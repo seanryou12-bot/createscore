@@ -15,6 +15,10 @@ button:hover:not(:disabled) { background: #eef2ff; }
 button:disabled { opacity: .4; cursor: default; }
 button[aria-pressed="true"] { background: #3451b2; border-color: #3451b2; color: #fff; }
 button.primary { background: #222; border-color: #222; color: #fff; }
+/* 재생 ↔ 정지로 글자가 바뀌어도 너비는 그대로 */
+#play, #play-range { white-space: nowrap; }
+#play { width: 120px; }
+#play-range { width: 160px; }
 #title { width: 190px; }
 #composer { width: 130px; }
 #tempo { width: 70px; }
