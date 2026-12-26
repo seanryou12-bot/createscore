@@ -1,0 +1,75 @@
+* { box-sizing: border-box; }
+body { margin: 0; background: #e9e9ee; color: #222; font: 14px/1.4 "Malgun Gothic", system-ui, sans-serif; }
+
+header { position: sticky; top: 0; z-index: 2; background: #fff; border-bottom: 1px solid #ccc; padding: 6px 12px; }
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 3px 0; }
+.brand { font-size: 18px; margin-right: 6px; }
+.sep { width: 1px; height: 22px; background: #ddd; }
+.group { display: inline-flex; flex-wrap: wrap; }
+.group button { border-radius: 0; margin-left: -1px; }
+.group button:first-child { border-radius: 6px 0 0 6px; margin-left: 0; }
+.group button:last-child { border-radius: 0 6px 6px 0; }
+button, input, select { font: inherit; border: 1px solid #bbb; border-radius: 6px; background: #fff; padding: 3px 9px; }
+button { cursor: pointer; }
+button:hover:not(:disabled) { background: #eef2ff; }
+button:disabled { opacity: .4; cursor: default; }
+button[aria-pressed="true"] { background: #3451b2; border-color: #3451b2; color: #fff; }
+button.primary { background: #222; border-color: #222; color: #fff; }
+#title { width: 190px; }
+#composer { width: 130px; }
+#tempo { width: 70px; }
+.status { color: #666; font-size: 12px; }
+#hint { min-width: 160px; }
+details ul { margin: 4px 0; padding-left: 18px; }
+details[open] { flex-basis: 100%; }
+
+#sheet { width: min(900px, calc(100% - 24px)); margin: 16px auto 40px; padding: 36px 28px; background: #fff; box-shadow: 0 2px 12px rgba(0,0,0,.15); }
+#print-title { margin: 0; text-align: center; font-size: 26px; }
+#print-composer { margin: 4px 0 18px; text-align: right; min-height: 20px; }
+.system svg { display: block; width: 100%; height: auto; user-select: none; }
+.adding .system svg { cursor: crosshair; }
+body:not(.adding) .note { cursor: pointer; }
+#add-note { font-weight: bold; }
+#beats { border-radius: 0; margin-left: -1px; }
+
+.placeholder { opacity: .25; }
+.by-chord { display: none; }
+#sheet { position: relative; }
+.lane-line { stroke: #9aa6d0; stroke-width: 1; stroke-dasharray: 3 4; pointer-events: none; }
+.lane, .chord, .range, .mnum rect, .mnum text { stroke: none; }
+.lane { fill: transparent; cursor: pointer; }
+.lane:hover { fill: rgba(52, 81, 178, .1); }
+.chord { font: bold 15px Arial, sans-serif; fill: #000; cursor: pointer; }
+.chord.playing { fill: #e0561f; }
+.mnum { cursor: pointer; }
+.mnum rect { fill: transparent; }
+.mnum:hover rect { fill: #dde4ff; }
+.mnum text { font: 11px Arial, sans-serif; text-anchor: middle; fill: #333; }
+.range { fill: rgba(52, 81, 178, .13); pointer-events: none; }
+.count { font: 10px "Malgun Gothic", sans-serif; text-anchor: end; stroke: none; pointer-events: none; }
+.count.empty { fill: #aaa; }
+.count.partial { fill: #c2570c; font-weight: bold; }
+.count.full { fill: #2e7d32; }
+#range-info { color: #3451b2; font-size: 12px; }
+#chord-pop { position: absolute; z-index: 1; display: flex; align-items: center; gap: 4px; padding: 6px 8px; background: #fff; border: 1px solid #bbb; border-radius: 8px; box-shadow: 0 4px 14px rgba(0,0,0,.2); font-size: 13px; }
+#chord-pop[hidden] { display: none; }
+#chord-input { width: 110px; }
+.caret { stroke: #1d5cff; stroke-width: 2; pointer-events: none; animation: blink 1s steps(1) infinite; }
+@keyframes blink { 50% { opacity: 0; } }
+.system { scroll-margin: 190px 0 20px; }
+.note.selected * { fill: #1d5cff; stroke: #1d5cff; }
+.note.playing * { fill: #e0561f; stroke: #e0561f; }
+
+#toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: #222; color: #fff; padding: 8px 16px; border-radius: 8px; opacity: 0; pointer-events: none; transition: opacity .2s; }
+#toast.show { opacity: 1; }
+
+@page { size: A4; margin: 14mm 12mm; }
+@media print {
+  body { background: #fff; }
+  .no-print { display: none !important; }
+  #sheet { width: 100%; margin: 0; padding: 0; box-shadow: none; }
+  .system { break-inside: avoid; }
+  .placeholder { opacity: 1; }
+  .caret, .lane, .lane-line, .range, .count { display: none; }
+  .note.selected *, .note.playing * { fill: #000; stroke: #000; }
+}

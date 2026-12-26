@@ -1,0 +1,788 @@
+// 편집기 UI
+(function () {
+  'use strict';
+  const M = window.Model;
+  const $ = (sel) => document.querySelector(sel);
+  const STORE = 'createscore.v1';
+
+  const state = {
+    score: load(),
+    adding: false,                  // '음표 추가'가 켜져 있을 때만 입력
+    pen: { dur: 'q', dot: false, rest: false, acc: null, art: blankArt(), dyn: '', tie: false },
+    sel: null,                      // {mi, staff, i}
+    cursor: null,                   // 글자 커서처럼 {mi, staff, i}: i번째 음표 앞
+    range: null,                    // 선택한 마디 {from, to}
+    anchor: 0,
+    undo: [],
+    redo: [],
+    view: null,
+  };
+
+  function blankArt() { return Object.fromEntries(M.ARTS.map((a) => [a, false])); }
+  function load() {
+    try {
+      const raw = localStorage.getItem(STORE);
+      if (raw) return M.sanitize(JSON.parse(raw));
+    } catch (e) { console.warn('자동 저장본을 읽지 못했습니다.', e); }
+    return M.newScore();
+  }
+  function save() {
+    try { localStorage.setItem(STORE, JSON.stringify(state.score)); } catch (e) { /* 저장 공간 사용 불가 */ }
+  }
+
+  let toastTimer = 0;
+  function toast(msg) {
+    const el = $('#toast');
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+  }
+
+  // ───── 변경 관리 ─────
+  function remember(snapshot) {
+    state.undo.push(snapshot);
+    if (state.undo.length > 200) state.undo.shift();
+    state.redo.length = 0;
+  }
+  /** fn이 false를 돌려주면 아무것도 바꾸지 않은 것으로 본다 */
+  function change(fn) {
+    stopPlay();
+    const before = JSON.stringify(state.score);
+    if (fn() === false) return false;
+    remember(before);
+    refresh();
+    return true;
+  }
+  function history(from, to) {
+    if (!from.length) return;
+    stopPlay();
+    to.push(JSON.stringify(state.score));
+    state.score = JSON.parse(from.pop());
+    state.sel = null;
+    refresh();
+  }
+
+  function refresh() {
+    save();
+    draw();
+    syncControls();
+  }
+
+  // ───── 커서 ─────
+  const eventsAt = (mi, staff) => state.score.measures[mi][staff];
+
+  function endCursor(staff = 'rh') {
+    for (let mi = state.score.measures.length - 1; mi >= 0; mi--) {
+      const n = eventsAt(mi, staff).length;
+      if (n) return { mi, staff, i: n };
+    }
+    return { mi: 0, staff, i: 0 };
+  }
+
+  function placeCaret(scroll = false) {
+    document.querySelector('.caret')?.remove();
+    const c = state.cursor;
+    c.mi = Math.min(c.mi, state.score.measures.length - 1);
+    c.i = Math.min(c.i, eventsAt(c.mi, c.staff).length);
+    if (state.sel) return; // 음표를 선택한 동안은 숨긴다
+    for (const sys of state.view.systems) {
+      const m = sys.measures.find((x) => x.mi === c.mi);
+      if (!m) continue;
+      const xs = m[c.staff];
+      let x = m.noteStart - 4;
+      if (c.i > 0) x = c.i < xs.length ? (xs[c.i - 1] + xs[c.i]) / 2 : Math.min(m.x1 - 4, xs[c.i - 1] + 15);
+      const top = c.staff === 'rh' ? m.trebleTop : m.bassTop;
+      const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+      for (const [k, v] of Object.entries({ x1: x, x2: x, y1: top - 8, y2: top + 48 })) line.setAttribute(k, v);
+      line.setAttribute('class', 'caret');
+      sys.svg.appendChild(line);
+      if (scroll) sys.svg.parentElement.scrollIntoView({ block: 'nearest' });
+    }
+  }
+
+  function setCursor(cursor, scroll) {
+    state.sel = null;
+    state.cursor = cursor;
+    markSelection();
+    syncControls();
+    placeCaret(scroll);
+  }
+
+  function moveCursor(dir) {
+    let { mi, staff, i } = state.cursor;
+    i += dir;
+    if (i < 0) {
+      if (mi === 0) return;
+      i = eventsAt(--mi, staff).length;
+    } else if (i > eventsAt(mi, staff).length) {
+      if (mi === state.score.measures.length - 1) return;
+      mi++;
+      i = 0;
+    }
+    setCursor({ mi, staff, i }, true);
+  }
+
+  const switchStaff = (staff) => setCursor({ ...state.cursor, staff }, true);
+
+  /** dir -1: 커서 앞 음표(Backspace), +1: 커서 뒤 음표(Delete). 마디가 비었으면 건너간다 */
+  function deleteAtCursor(dir) {
+    let { mi, staff, i } = state.cursor;
+    if (dir < 0) {
+      while (i === 0 && mi > 0) i = eventsAt(--mi, staff).length;
+      if (i === 0) return;
+      i--;
+    } else {
+      while (i === eventsAt(mi, staff).length && mi < state.score.measures.length - 1) { mi++; i = 0; }
+      if (i === eventsAt(mi, staff).length) return;
+    }
+    change(() => {
+      eventsAt(mi, staff).splice(i, 1);
+      state.cursor = { mi, staff, i };
+    });
+    placeCaret(true);
+  }
+
+  // ───── 마디 선택 ─────
+  function markRange() {
+    document.querySelectorAll('.range').forEach((el) => el.remove());
+    if (state.range) {
+      const last = state.score.measures.length - 1;
+      state.range.to = Math.min(state.range.to, last);
+      state.range.from = Math.min(state.range.from, state.range.to);
+      for (const sys of state.view.systems) {
+        for (const m of sys.measures) {
+          if (m.mi < state.range.from || m.mi > state.range.to) continue;
+          const rect = window.ScoreRender.svgEl(sys.svg, 'rect', { class: 'range', x: m.x0, y: m.top, width: m.x1 - m.x0, height: m.bottom - m.top });
+          sys.svg.prepend(rect);
+        }
+      }
+    }
+    $('#play-range').disabled = !state.range && !window.Player.playing;
+    $('#range-info').textContent = !state.range ? '' : state.range.from === state.range.to
+      ? `${state.range.from + 1}마디 선택` : `${state.range.from + 1}~${state.range.to + 1}마디 선택`;
+  }
+
+  /** extend: 처음 누른 마디부터 여기까지 */
+  function selectMeasure(mi, extend) {
+    const r = state.range;
+    if (extend && r) state.range = { from: Math.min(state.anchor, mi), to: Math.max(state.anchor, mi) };
+    else {
+      state.anchor = mi;
+      state.range = r && r.from === mi && r.to === mi ? null : { from: mi, to: mi };
+    }
+    markRange();
+  }
+
+  // ───── 코드 ─────
+  let chordAt = null; // 편집 중인 {mi, t}
+  function closeChord() {
+    chordAt = null;
+    // 숨긴 입력칸에 포커스가 남으면 다음 키 입력이 무시된다
+    if ($('#chord-pop').contains(document.activeElement)) document.activeElement.blur();
+    $('#chord-pop').hidden = true;
+  }
+
+  function openChord(e, at, sys) {
+    const measure = at.m;
+    const cap = M.capacity(state.score.timeSig);
+    const snap = Number(state.score.timeSig.split('/')[1]) >= 8 ? 8 : 16; // 한 박 단위
+    const label = e.target.closest('.chord');
+    let t;
+    if (label) t = Number(label.dataset.tick);
+    else {
+      const raw = window.ScoreRender.interpolate(measure.points, 1, 0, at.x + 8);
+      t = Math.min(cap - snap, Math.max(0, Math.floor(raw / snap) * snap));
+    }
+    chordAt = { mi: at.mi, t };
+    const old = state.score.measures[at.mi].chords.find((x) => x.t === t);
+    const pop = $('#chord-pop');
+    const sheet = $('#sheet').getBoundingClientRect();
+    const box = sys.svg.getBoundingClientRect();
+    const k = box.width / sys.width;
+    pop.hidden = false;
+    const x = box.left - sheet.left + window.ScoreRender.interpolate(measure.points, 0, 1, t) * k - 20;
+    pop.style.left = `${Math.max(4, Math.min(x, sheet.width - pop.offsetWidth - 4))}px`;
+    pop.style.top = `${box.top - sheet.top + (measure.laneY + 14) * k}px`;
+    $('#chord-where').textContent = `${at.mi + 1}마디 ${t / 16 + 1}박`;
+    $('#chord-input').value = old ? old.name : '';
+    $('#chord-delete').disabled = !old;
+    $('#chord-input').focus();
+    $('#chord-input').select();
+  }
+
+  /** name이 비어 있으면 삭제 */
+  function setChord(name) {
+    if (!chordAt) return;
+    const { mi, t } = chordAt;
+    const chord = M.parseChord(name);
+    if (name.trim() && !chord) {
+      toast('알 수 없는 코드입니다. 영문으로 입력하세요. 예: C, Gm7, F#dim, C/E');
+      return;
+    }
+    closeChord();
+    const measure = state.score.measures[mi];
+    const old = measure.chords.find((x) => x.t === t);
+    if ((old?.name ?? '') === (chord?.name ?? '')) return;
+    change(() => {
+      measure.chords = measure.chords.filter((x) => x.t !== t);
+      if (chord) measure.chords.push({ t, name: chord.name });
+      measure.chords.sort((x, y) => x.t - y.t);
+    });
+    if (chord) window.Player.preview(chord.midis);
+  }
+
+  // ───── 화면 ─────
+  function draw() {
+    const s = state.score;
+    closeChord();
+    $('#print-title').textContent = s.title;
+    $('#print-composer').textContent = s.composer;
+    state.view = window.ScoreRender.render($('#score'), s);
+    state.view.systems.forEach((sys) => {
+      sys.svg.addEventListener('click', (e) => onClick(e, sys));
+      sys.svg.addEventListener('mousemove', (e) => onHover(e, sys));
+      sys.svg.addEventListener('mouseleave', () => { $('#hint').textContent = ''; });
+    });
+    markSelection();
+    markRange();
+    placeCaret();
+  }
+
+  function markSelection() {
+    document.querySelectorAll('.note.selected').forEach((el) => el.classList.remove('selected'));
+    if (!state.sel) return;
+    state.view.elements.get(`${state.sel.mi}:${state.sel.staff}:${state.sel.i}`)?.classList.add('selected');
+  }
+
+  const selected = () => (state.sel ? state.score.measures[state.sel.mi]?.[state.sel.staff][state.sel.i] : null);
+
+  function syncControls() {
+    const s = state.score;
+    for (const [id, v] of [['title', s.title], ['composer', s.composer], ['tempo', s.tempo], ['timesig', s.timeSig], ['key', s.key]]) {
+      const el = $('#' + id);
+      if (document.activeElement !== el) el.value = v;
+    }
+    const ev = selected();
+    const cur = ev || state.pen;
+    const acc = ev ? (ev.pitches.length && ev.pitches.every((n) => n.acc === ev.pitches[0].acc) ? ev.pitches[0].acc : null) : state.pen.acc;
+    const press = (el, on) => el.setAttribute('aria-pressed', String(!!on));
+    press($('#add-note'), state.adding);
+    document.body.classList.toggle('adding', state.adding);
+    $('#beats').value = `${cur.dur}|${cur.dot ? 1 : 0}`;
+    document.querySelectorAll('[data-dur]').forEach((b) => press(b, b.dataset.dur === cur.dur));
+    document.querySelectorAll('[data-art]').forEach((b) => press(b, cur.art[b.dataset.art]));
+    document.querySelectorAll('[data-acc]').forEach((b) => press(b, String(acc) === b.dataset.acc));
+    press($('#dot'), cur.dot);
+    press($('#rest'), cur.rest);
+    press($('#tie'), cur.tie);
+    $('#dyn').value = cur.dyn;
+    const c = state.cursor;
+    let target = `커서: ${c.mi + 1}마디 ${c.staff === 'rh' ? '오른손' : '왼손'} · Backspace: 앞 음표 삭제`;
+    if (state.adding) target = `음표 추가 중 (Esc: 끄기) · ${target}`;
+    if (ev) {
+      const used = M.usedTicks(s.measures[state.sel.mi][state.sel.staff]);
+      target = `선택한 음표 수정 중 · ${state.sel.mi + 1}마디 ${used / 16} / ${M.capacity(s.timeSig) / 16}박 (Delete/Backspace: 삭제)`;
+    }
+    $('#palette-target').textContent = target;
+    $('#undo').disabled = !state.undo.length;
+    $('#redo').disabled = !state.redo.length;
+    $('#delete-note').disabled = !ev;
+  }
+
+  // ───── 마우스 입력 ─────
+  function locate(e, sys) {
+    const box = sys.svg.getBoundingClientRect();
+    const x = ((e.clientX - box.left) / box.width) * sys.width;
+    const y = ((e.clientY - box.top) / box.height) * sys.height;
+    const m = sys.measures.find((mm) => x >= mm.x0 && x < mm.x1);
+    if (!m) return null;
+    const staff = y < m.laneY ? 'rh' : 'lh';
+    const top = staff === 'rh' ? m.trebleTop : m.bassTop;
+    const topPitch = staff === 'rh' ? 38 : 26;
+    const [lo, hi] = M.RANGE[staff];
+    const p = Math.min(hi, Math.max(lo, topPitch - Math.round((y - top) / 5)));
+    let hit = -1, best = 11;
+    m[staff].forEach((nx, i) => {
+      if (Math.abs(nx - x) < best) { best = Math.abs(nx - x); hit = i; }
+    });
+    return { m, mi: m.mi, staff, p, x, y, hit };
+  }
+
+  const pitchName = (p) => 'CDEFGAB'[p % 7] + Math.floor(p / 7);
+
+  function onHover(e, sys) {
+    const at = locate(e, sys);
+    $('#hint').textContent = at ? `${at.mi + 1}마디 · ${at.staff === 'rh' ? '오른손' : '왼손'} · ${pitchName(at.p)}` : '';
+  }
+
+  function onClick(e, sys) {
+    const at = locate(e, sys);
+    closeChord();
+    const number = e.target.closest('.mnum');
+    if (number) { selectMeasure(Number(number.dataset.mi), e.shiftKey); return; }
+    if (!at) return;
+    if (e.shiftKey) { selectMeasure(at.mi, true); if (!state.range) selectMeasure(at.mi); return; }
+    if (e.target.closest('.lane, .chord')) { openChord(e, at, sys); return; }
+    const { mi, staff, p, hit } = at;
+    const events = state.score.measures[mi][staff];
+    const index = at.m[staff].filter((nx) => nx < at.x).length;
+
+    if (!state.adding) {
+      // 음표 머리·기둥을 누르면 선택, 그 밖의 곳은 커서를 옮긴다
+      const note = e.target.closest('.note');
+      if (note) {
+        const [a, b, c] = note.dataset.id.split(':');
+        select({ mi: Number(a), staff: b, i: Number(c) });
+      } else if (hit >= 0 && events[hit].pitches.some((n) => n.p === p)) {
+        select({ mi, staff, i: hit });
+      } else {
+        setCursor({ mi, staff, i: index });
+      }
+      return;
+    }
+
+    if (hit >= 0) {
+      const ev = events[hit];
+      if (!ev.rest && ev.pitches.some((n) => n.p === p)) { select({ mi, staff, i: hit }); return; }
+      if (state.pen.rest) { select({ mi, staff, i: hit }); return; }
+      // 같은 위치의 다른 음높이 → 화음에 추가 (쉼표였다면 음표로)
+      state.sel = null;
+      change(() => {
+        state.cursor = { mi, staff, i: hit + 1 };
+        ev.rest = false;
+        ev.pitches.push({ p, acc: state.pen.acc });
+        ev.pitches.sort((a, b) => a.p - b.p);
+      });
+      hear(ev);
+      return;
+    }
+
+    insert(mi, staff, index, p);
+  }
+
+  function select(sel) {
+    state.sel = sel;
+    if (sel) state.cursor = { mi: sel.mi, staff: sel.staff, i: sel.i + 1 };
+    markSelection();
+    syncControls();
+    placeCaret();
+    const ev = selected();
+    if (ev) hear(ev);
+  }
+
+  function hear(ev) {
+    if (ev.rest) return;
+    const list = M.resolvePitches(state.score).get(ev);
+    if (list) window.Player.preview(list.map((n) => M.midiOf(n.p, n.alter)));
+  }
+
+  function insert(mi, staff, index, p) {
+    const pen = state.pen;
+    const ev = {
+      dur: pen.dur, dot: pen.dot, rest: pen.rest,
+      pitches: pen.rest ? [] : [{ p, acc: pen.acc }],
+      art: { ...pen.art }, dyn: pen.dyn, tie: pen.tie && !pen.rest,
+    };
+    const cap = M.capacity(state.score.timeSig);
+    state.sel = null;
+    const ok = change(() => {
+      const events = state.score.measures[mi]?.[staff] ?? [];
+      if (M.usedTicks(events) + M.eventTicks(ev) > cap) {
+        toast('마디에 남은 박자가 부족합니다. 더 짧은 길이를 고르세요.');
+        return false;
+      }
+      if (!state.score.measures[mi]) state.score.measures.push({ ...M.emptyMeasure(), [staff]: events });
+      events.splice(index, 0, ev);
+      state.cursor = { mi, staff, i: index + 1 };
+      // 마지막 마디를 채우면 다음 마디를 자동으로 만든다
+      if (mi === state.score.measures.length - 1 && M.usedTicks(events) === cap) state.score.measures.push(M.emptyMeasure());
+    });
+    if (ok) {
+      // 셈여림은 한 번만 적용
+      state.pen.dyn = '';
+      syncControls();
+      hear(ev);
+    }
+  }
+
+  // ───── 속성 바꾸기 ─────
+  /** 선택한 음표가 있으면 그것을, 없으면 입력 설정을 바꾼다 */
+  function edit(apply) {
+    const ev = selected();
+    if (!ev) { apply(state.pen, false); syncControls(); return; }
+    change(() => {
+      const copy = JSON.parse(JSON.stringify(ev));
+      if (apply(copy, true) === false) return false;
+      const events = state.score.measures[state.sel.mi][state.sel.staff];
+      let over = M.usedTicks(events) - M.eventTicks(ev) + M.eventTicks(copy) - M.capacity(state.score.timeSig);
+      let eaten = 0;
+      while (over > 0 && events[state.sel.i + 1 + eaten]?.rest) over -= M.eventTicks(events[state.sel.i + 1 + eaten++]);
+      if (over > 0) {
+        toast('마디에 남은 박이 부족합니다. 뒤의 음표를 지우거나 줄여 주세요.');
+        return false;
+      }
+      events.splice(state.sel.i, 1 + eaten, copy, ...restsFor(-over * (eaten > 0)));
+    });
+  }
+
+  /** 주어진 길이를 채우는 쉼표들 */
+  function restsFor(ticks) {
+    const out = [];
+    for (const [dur, len] of Object.entries(M.DUR_TICKS).sort((x, y) => y[1] - x[1])) {
+      while (ticks >= len) {
+        out.push({ dur, dot: false, rest: true, pitches: [], art: blankArt(), dyn: '', tie: false });
+        ticks -= len;
+      }
+    }
+    return out;
+  }
+
+  // 고를 수 있는 음표 길이 (4분음표 = 1박), 짧은 것부터
+  const LENGTHS = Object.keys(M.DUR_TICKS)
+    .flatMap((dur) => [false, true].map((dot) => ({ dur, dot, ticks: M.eventTicks({ dur, dot }) })))
+    .sort((x, y) => x.ticks - y.ticks);
+
+  const setLength = ({ dur, dot }) => edit((t) => { t.dur = dur; t.dot = dot; });
+
+  function stepLength(dir) {
+    const cur = M.eventTicks(selected() || state.pen);
+    const next = dir > 0 ? LENGTHS.find((l) => l.ticks > cur) : [...LENGTHS].reverse().find((l) => l.ticks < cur);
+    if (next) setLength(next);
+  }
+
+  function toggleAdding(on = !state.adding) {
+    state.adding = on;
+    state.sel = null;
+    markSelection();
+    syncControls();
+    placeCaret();
+  }
+
+  function setRest(t, isEvent) {
+    const on = !t.rest;
+    t.rest = on;
+    if (!isEvent) return;
+    if (on) { t.pitches = []; t.tie = false; }
+    else t.pitches = [{ p: state.sel.staff === 'rh' ? 34 : 22, acc: null }];
+  }
+
+  function deleteSelected() {
+    if (!selected()) return;
+    const { mi, staff, i } = state.sel;
+    state.sel = null;
+    change(() => {
+      state.score.measures[mi][staff].splice(i, 1);
+      state.cursor = { mi, staff, i };
+    });
+  }
+
+  function movePitch(delta) {
+    edit((t, isEvent) => {
+      if (!isEvent || t.rest) return false;
+      const [lo, hi] = M.RANGE[state.sel.staff];
+      if (t.pitches.some((n) => n.p + delta < lo || n.p + delta > hi)) return false;
+      t.pitches.forEach((n) => { n.p += delta; });
+    });
+    const ev = selected();
+    if (ev) hear(ev);
+  }
+
+  function stepSelection(dir) {
+    const { mi, staff, i } = state.sel;
+    const flat = [];
+    state.score.measures.forEach((m, a) => m[staff].forEach((_, b) => flat.push({ mi: a, staff, i: b })));
+    const k = flat.findIndex((f) => f.mi === mi && f.i === i);
+    if (flat[k + dir]) select(flat[k + dir]);
+  }
+
+  /** 키보드 입력: 커서 위치에 넣고, 마디 끝에서 자리가 없으면 다음 마디로 */
+  function typeNote(letter) {
+    let { mi, staff, i } = state.cursor;
+    const cap = M.capacity(state.score.timeSig);
+    const need = M.eventTicks(state.pen);
+    if (need > cap) { toast('이 박자에는 너무 긴 음표입니다.'); return; }
+    const full = (k) => k < state.score.measures.length && M.usedTicks(eventsAt(k, staff)) + need > cap;
+    if (full(mi)) {
+      if (i < eventsAt(mi, staff).length) { toast('마디에 남은 박자가 부족합니다.'); return; }
+      do mi++; while (full(mi));
+      i = 0;
+    }
+
+    // 직전 음에서 가장 가까운 옥타브를 고른다
+    let ref = staff === 'rh' ? 32 : 24;
+    const before = state.score.measures.slice(0, mi + 1)
+      .flatMap((m, k) => (k === mi ? m[staff].slice(0, i) : m[staff]));
+    for (const e of before) if (!e.rest) ref = e.pitches[0].p;
+    const step = 'cdefgab'.indexOf(letter);
+    let p = step + 7 * Math.round((ref - step) / 7);
+    const [lo, hi] = M.RANGE[staff];
+    p = Math.min(hi, Math.max(lo, p));
+
+    insert(mi, staff, i, p);
+    placeCaret(true);
+  }
+
+  // ───── 재생 ─────
+  let playingIds = [];
+  function highlight(ids) {
+    if (ids.join() === playingIds.join()) return;
+    playingIds.forEach((id) => state.view.elements.get(id)?.classList.remove('playing'));
+    ids.forEach((id) => state.view.elements.get(id)?.classList.add('playing'));
+    playingIds = ids;
+    state.view.elements.get(ids.find((id) => !id.startsWith('chord:')) ?? ids[0])?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  }
+  function stopPlay() {
+    window.Player.stop();
+    if (state.view) highlight([]);
+    $('#play').textContent = '▶ 전체 듣기';
+    $('#play-range').textContent = '▶ 선택 마디 듣기';
+    $('#play-range').disabled = !state.range;
+  }
+
+  /** range가 없으면 from 마디부터 끝까지 */
+  function play(button, range, from = 0) {
+    if (window.Player.playing) { stopPlay(); return; }
+    const plan = range ? M.buildPlayback(state.score, range.from, range.to) : M.buildPlayback(state.score, from);
+    if (!plan.notes.length) { toast('재생할 음표나 코드가 없습니다.'); return; }
+    $(button).textContent = '■ 정지';
+    $(button).disabled = false;
+    window.Player.start(plan, { onFrame: highlight, onEnd: stopPlay });
+  }
+
+  const playAll = () => play('#play', null);
+  const playRange = () => play('#play-range', state.range);
+  /** 스페이스: 선택한 마디 → 선택한 음표의 마디부터 → 전체 */
+  function playKey() {
+    if (state.range) playRange();
+    else play('#play', null, state.sel ? state.sel.mi : 0);
+  }
+
+  // ───── 파일 ─────
+  const fileName = (ext) => (state.score.title.replace(/[\\/:*?"<>|]/g, '').trim() || '악보') + ext;
+
+  function download(blob, name) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function exportJson() {
+    download(new Blob([JSON.stringify(state.score, null, 1)], { type: 'application/json' }), fileName('.score.json'));
+  }
+
+  function replaceScore(score) {
+    state.sel = null;
+    state.range = null;
+    change(() => {
+      state.score = score;
+      state.cursor = endCursor();
+    });
+  }
+
+  async function importJson(file) {
+    try {
+      replaceScore(M.sanitize(JSON.parse(await file.text())));
+      toast('악보를 불러왔습니다.');
+    } catch (e) {
+      toast('파일을 열 수 없습니다: ' + e.message);
+    }
+  }
+
+  let savingPdf = false;
+  async function savePdf() {
+    if (savingPdf) return;
+    savingPdf = true;
+    stopPlay();
+    const P = window.ScorePdf;
+    const name = P.fileName(state.score.title);
+    try {
+      let dir = null;
+      if (P.canPickFolder()) {
+        dir = await P.getFolder(() => toast('처음 한 번만: createscore 안의 scores 폴더를 선택하세요.'));
+        if (!dir) { toast('PDF 저장을 취소했습니다.'); return; }
+      }
+      const blob = await P.build(state.score, state.view.systems);
+      if (dir) {
+        const saved = await P.write(dir, name, blob);
+        toast(`${dir.name} 폴더에 저장했습니다: ${saved}`);
+      } else {
+        // 폴더 저장을 지원하지 않는 브라우저는 다운로드로 대신한다
+        download(blob, name);
+        toast('이 브라우저는 폴더 저장을 지원하지 않아 다운로드했습니다.');
+      }
+    } catch (e) {
+      console.error(e);
+      if (e.name === 'NotFoundError') await P.forgetFolder();
+      toast(e.name === 'NotFoundError' ? '저장 폴더를 찾을 수 없습니다. 다시 눌러 선택하세요.' : 'PDF 저장에 실패했습니다: ' + e.message);
+    } finally {
+      savingPdf = false;
+    }
+  }
+
+  // ───── 이벤트 연결 ─────
+  for (const t of M.TIME_SIGS) $('#timesig').add(new Option(t, t));
+  const keyLabel = (n) => (n === 0 ? '조표 없음' : n > 0 ? `♯ ${n}개` : `♭ ${-n}개`);
+  Object.entries(M.KEYS).sort((a, b) => a[1] - b[1]).forEach(([k, n]) => {
+    $('#key').add(new Option(`${k.replace('#', '♯').replace(/^(.)b$/, '$1♭')} 장조 (${keyLabel(n)})`, k));
+  });
+
+  let textBefore = null;
+  for (const id of ['title', 'composer']) {
+    const el = $('#' + id);
+    el.addEventListener('focus', () => { textBefore = JSON.stringify(state.score); });
+    el.addEventListener('input', () => {
+      state.score[id] = el.value;
+      $('#print-' + id).textContent = el.value;
+      save();
+    });
+    el.addEventListener('change', () => {
+      if (textBefore) remember(textBefore);
+      textBefore = JSON.stringify(state.score);
+      syncControls();
+    });
+  }
+  $('#tempo').addEventListener('change', (e) => {
+    change(() => { state.score.tempo = Math.min(300, Math.max(20, Number(e.target.value) || 100)); });
+    e.target.value = state.score.tempo;
+  });
+  $('#key').addEventListener('change', (e) => change(() => { state.score.key = e.target.value; }));
+  $('#timesig').addEventListener('change', (e) => {
+    const next = e.target.value;
+    const over = state.score.measures.findIndex((m) => M.STAFFS.some((s) => M.usedTicks(m[s]) > M.capacity(next)));
+    if (over >= 0) {
+      toast(`${over + 1}마디의 음표가 ${next} 박자를 넘습니다. 먼저 줄여 주세요.`);
+      e.target.value = state.score.timeSig;
+      return;
+    }
+    const late = state.score.measures.findIndex((m) => m.chords.some((x) => x.t >= M.capacity(next)));
+    if (late >= 0) {
+      toast(`${late + 1}마디의 코드가 ${next} 박자를 벗어납니다. 먼저 옮기거나 지워 주세요.`);
+      e.target.value = state.score.timeSig;
+      return;
+    }
+    change(() => { state.score.timeSig = next; });
+  });
+
+  $('#add-note').addEventListener('click', () => toggleAdding());
+  const BEAT_NAMES = { w: '온', h: '2분', q: '4분', 8: '8분', 16: '16분', 32: '32분' };
+  for (const l of LENGTHS) {
+    const name = `${l.dot ? '점' : ''}${BEAT_NAMES[l.dur]}음표`;
+    $('#beats').add(new Option(`${l.ticks / 16}박 (${name})`, `${l.dur}|${l.dot ? 1 : 0}`));
+  }
+  $('#beats').addEventListener('change', (e) => {
+    const [dur, dot] = e.target.value.split('|');
+    setLength({ dur, dot: dot === '1' });
+    syncControls();
+    e.target.blur();
+  });
+  $('#shorter').addEventListener('click', () => stepLength(-1));
+  $('#longer').addEventListener('click', () => stepLength(1));
+  document.querySelectorAll('[data-dur]').forEach((b) => b.addEventListener('click', () => edit((t) => { t.dur = b.dataset.dur; })));
+  document.querySelectorAll('[data-art]').forEach((b) => b.addEventListener('click', () => edit((t) => {
+    t.art[b.dataset.art] = !t.art[b.dataset.art];
+  })));
+  document.querySelectorAll('[data-acc]').forEach((b) => b.addEventListener('click', () => {
+    const v = b.dataset.acc === 'null' ? null : Number(b.dataset.acc);
+    edit((t, isEvent) => {
+      if (isEvent) t.pitches.forEach((n) => { n.acc = v; });
+      else t.acc = v;
+    });
+    const ev = selected();
+    if (ev) hear(ev);
+  }));
+  $('#dot').addEventListener('click', () => edit((t) => { t.dot = !t.dot; }));
+  $('#rest').addEventListener('click', () => edit(setRest));
+  $('#tie').addEventListener('click', () => edit((t, isEvent) => {
+    if (isEvent && t.rest) return false;
+    t.tie = !t.tie;
+  }));
+  $('#dyn').addEventListener('change', (e) => { edit((t) => { t.dyn = e.target.value; }); e.target.blur(); });
+  $('#delete-note').addEventListener('click', deleteSelected);
+
+  $('#add-measure').addEventListener('click', () => change(() => {
+    const at = state.sel ? state.sel.mi + 1 : state.score.measures.length;
+    state.score.measures.splice(at, 0, M.emptyMeasure());
+    state.sel = null;
+  }));
+  $('#remove-measure').addEventListener('click', () => change(() => {
+    if (state.score.measures.length === 1) return false;
+    const at = state.sel ? state.sel.mi : state.score.measures.length - 1;
+    state.score.measures.splice(at, 1);
+    state.sel = null;
+  }));
+
+  $('#undo').addEventListener('click', () => history(state.undo, state.redo));
+  $('#redo').addEventListener('click', () => history(state.redo, state.undo));
+  $('#play').addEventListener('click', playAll);
+  $('#play-range').addEventListener('click', playRange);
+  $('#chord-pop').addEventListener('submit', (e) => { e.preventDefault(); setChord($('#chord-input').value); });
+  $('#chord-delete').addEventListener('click', () => setChord(''));
+  $('#chord-pop').addEventListener('keydown', (e) => { if (e.key === 'Escape') closeChord(); });
+  $('#new').addEventListener('click', () => {
+    if (confirm('새 악보를 만들까요? (되돌리기로 복구할 수 있습니다)')) replaceScore(M.newScore());
+  });
+  $('#example').addEventListener('click', () => {
+    if (confirm('예제 곡을 불러올까요? (되돌리기로 복구할 수 있습니다)')) replaceScore(M.sanitize(window.exampleScore()));
+  });
+  $('#export').addEventListener('click', exportJson);
+  $('#import').addEventListener('click', () => $('#file').click());
+  $('#file').addEventListener('change', (e) => {
+    if (e.target.files[0]) importJson(e.target.files[0]);
+    e.target.value = '';
+  });
+  $('#pdf').addEventListener('click', savePdf);
+
+  // 버튼을 누른 뒤에도 스페이스가 재생으로 동작하도록 포커스를 남기지 않는다
+  document.addEventListener('click', (e) => e.target.closest('button')?.blur());
+
+  document.addEventListener('keydown', (e) => {
+    if (e.target.closest('input, select, textarea')) return;
+    const k = e.key.toLowerCase();
+    const code = e.code; // 한글 입력 상태에서도 동작하도록 물리 키를 사용
+    const letter = /^Key[A-Z]$/.test(code) ? code[3].toLowerCase() : k;
+    if (e.ctrlKey || e.metaKey) {
+      if (letter === 'z') { e.preventDefault(); e.shiftKey ? history(state.redo, state.undo) : history(state.undo, state.redo); }
+      else if (letter === 'y') { e.preventDefault(); history(state.redo, state.undo); }
+      return;
+    }
+    if (e.altKey) return;
+    const durKeys = { 1: 'w', 2: 'h', 3: 'q', 4: '8', 5: '16', 6: '32' };
+    if (durKeys[k]) edit((t) => { t.dur = durKeys[k]; });
+    else if (k === '.') edit((t) => { t.dot = !t.dot; });
+    else if (letter === 'r') edit(setRest);
+    else if (letter === 't') $('#tie').click();
+    else if (letter === 'n') toggleAdding();
+    else if ('abcdefg'.includes(letter) && letter.length === 1) {
+      if (state.adding) typeNote(letter);
+      else toast('‘음표 추가’를 켜면 입력할 수 있습니다. (N 키)');
+    }
+    else if (k === ' ') { e.preventDefault(); playKey(); }
+    else if (k === 'escape') {
+      closeChord();
+      if (state.sel) select(null);
+      else if (state.range) { state.range = null; markRange(); }
+      else toggleAdding(false);
+    }
+    else if (k === 'delete' || k === 'backspace') {
+      e.preventDefault();
+      if (state.sel) deleteSelected();
+      else deleteAtCursor(k === 'backspace' ? -1 : 1);
+    }
+    else if (k === 'arrowup' && state.sel) { e.preventDefault(); movePitch(e.shiftKey ? 7 : 1); }
+    else if (k === 'arrowdown' && state.sel) { e.preventDefault(); movePitch(e.shiftKey ? -7 : -1); }
+    else if (k === 'arrowleft' && state.sel) { e.preventDefault(); stepSelection(-1); }
+    else if (k === 'arrowright' && state.sel) { e.preventDefault(); stepSelection(1); }
+    else if (k === 'arrowleft') { e.preventDefault(); moveCursor(-1); }
+    else if (k === 'arrowright') { e.preventDefault(); moveCursor(1); }
+    else if (k === 'arrowup') { e.preventDefault(); switchStaff('rh'); }
+    else if (k === 'arrowdown') { e.preventDefault(); switchStaff('lh'); }
+  });
+
+  state.cursor = endCursor();
+  draw();
+  syncControls();
+})();

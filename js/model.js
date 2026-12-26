@@ -1,0 +1,278 @@
+// 악보 데이터와 음악 이론 계산 (화면과 무관)
+(function (root) {
+  'use strict';
+
+  // 길이 단위(tick): 온음표 = 64
+  const DUR_TICKS = { w: 64, h: 32, q: 16, '8': 8, '16': 4, '32': 2 };
+  const STAFFS = ['rh', 'lh'];
+  const STEPS = ['c', 'd', 'e', 'f', 'g', 'a', 'b'];
+  const SEMITONES = [0, 2, 4, 5, 7, 9, 11];
+  // 조표: 양수 = 샵 개수, 음수 = 플랫 개수
+  const KEYS = { Cb: -7, Gb: -6, Db: -5, Ab: -4, Eb: -3, Bb: -2, F: -1, C: 0, G: 1, D: 2, A: 3, E: 4, B: 5, 'F#': 6, 'C#': 7 };
+  const SHARP_ORDER = [3, 0, 4, 1, 5, 2, 6]; // F C G D A E B
+  const TIME_SIGS = ['4/4', '3/4', '2/4', '2/2', '6/8', '3/8', '9/8', '12/8'];
+  const DYNAMICS = { pp: 0.22, p: 0.34, mp: 0.47, mf: 0.62, f: 0.8, ff: 1.0 };
+  const ARTS = ['accent', 'staccato', 'tenuto', 'marcato', 'fermata'];
+  // 음높이 p = 옥타브*7 + 계이름(C=0)
+  const RANGE = { rh: [21, 52], lh: [7, 38] };
+
+  const eventTicks = (e) => DUR_TICKS[e.dur] * (e.dot ? 1.5 : 1);
+  const usedTicks = (events) => events.reduce((s, e) => s + eventTicks(e), 0);
+  function capacity(timeSig) {
+    const [n, d] = timeSig.split('/').map(Number);
+    return (n * 64) / d;
+  }
+  const emptyMeasure = () => ({ rh: [], lh: [], chords: [] });
+
+  // 코드 종류 -> 근음에서의 반음 간격
+  const QUALITIES = {
+    '': [0, 4, 7], maj: [0, 4, 7], m: [0, 3, 7], min: [0, 3, 7], '-': [0, 3, 7], 5: [0, 7],
+    7: [0, 4, 7, 10], maj7: [0, 4, 7, 11], M7: [0, 4, 7, 11], '△7': [0, 4, 7, 11],
+    m7: [0, 3, 7, 10], min7: [0, 3, 7, 10], '-7': [0, 3, 7, 10], mM7: [0, 3, 7, 11], mmaj7: [0, 3, 7, 11],
+    dim: [0, 3, 6], '°': [0, 3, 6], dim7: [0, 3, 6, 9], '°7': [0, 3, 6, 9], m7b5: [0, 3, 6, 10], 'ø': [0, 3, 6, 10],
+    aug: [0, 4, 8], '+': [0, 4, 8], aug7: [0, 4, 8, 10], '7#5': [0, 4, 8, 10], '7b5': [0, 4, 6, 10],
+    sus: [0, 5, 7], sus4: [0, 5, 7], sus2: [0, 2, 7], '7sus4': [0, 5, 7, 10],
+    6: [0, 4, 7, 9], m6: [0, 3, 7, 9], add9: [0, 4, 7, 14], madd9: [0, 3, 7, 14],
+    9: [0, 4, 7, 10, 14], maj9: [0, 4, 7, 11, 14], M9: [0, 4, 7, 11, 14], m9: [0, 3, 7, 10, 14],
+    '7b9': [0, 4, 7, 10, 13], '7#9': [0, 4, 7, 10, 15], 11: [0, 7, 10, 14, 17], m11: [0, 3, 7, 10, 14, 17], 13: [0, 4, 7, 10, 14, 21],
+  };
+  const ACCIDENTAL = { '': 0, '#': 1, b: -1 };
+
+  /** 'Gm7', 'F#', 'C/E' 등을 해석한다. 알 수 없으면 null. midis는 근음을 3옥타브에 둔 기본 자리. */
+  function parseChord(text) {
+    const s = String(text ?? '').trim().replace(/♯/g, '#').replace(/♭/g, 'b').replace(/\s+/g, '');
+    const found = /^([A-Ga-g])([#b]?)([^/]*)(?:\/([A-Ga-g])([#b]?))?$/.exec(s);
+    if (!found) return null;
+    const [, root, acc, quality, bass, bassAcc] = found;
+    if (!Object.prototype.hasOwnProperty.call(QUALITIES, quality)) return null;
+    const pc = (letter, sign) => SEMITONES[STEPS.indexOf(letter.toLowerCase())] + ACCIDENTAL[sign];
+    const base = 48 + pc(root, acc);
+    const midis = QUALITIES[quality].map((n) => base + n);
+    let name = root.toUpperCase() + acc + quality;
+    if (bass) {
+      let low = 36 + ((pc(bass, bassAcc) + 12) % 12);
+      while (low + 12 < base) low += 12;
+      midis.unshift(low);
+      name += '/' + bass.toUpperCase() + bassAcc;
+    }
+    return { name, midis };
+  }
+
+  /** 마디별로 울리는 코드 구간. 코드는 다음 코드가 나올 때까지 이어진다. */
+  function chordSegments(score) {
+    const cap = capacity(score.timeSig);
+    let current = null;
+    return score.measures.map((measure) => {
+      const list = measure.chords || [];
+      const starts = list.map((x, k) => ({ t: x.t, name: x.name, k }));
+      if (current && !(list[0]?.t === 0)) starts.unshift({ t: 0, name: current, k: -1 });
+      if (list.length) current = list[list.length - 1].name;
+      return starts.map((x, n) => ({ ...x, end: starts[n + 1]?.t ?? cap }));
+    });
+  }
+  function newScore() {
+    return {
+      title: '제목 없는 곡', composer: '', tempo: 100, timeSig: '4/4', key: 'C',
+      measures: Array.from({ length: 8 }, emptyMeasure),
+    };
+  }
+
+  function keyAlter(key, step) {
+    const n = KEYS[key] || 0;
+    if (n > 0 && SHARP_ORDER.slice(0, n).includes(step)) return 1;
+    if (n < 0 && SHARP_ORDER.slice(7 + n).includes(step)) return -1;
+    return 0;
+  }
+
+  /**
+   * 각 음표의 실제 반음 변화를 계산한다. 임시표는 같은 마디 안에서 유지되고,
+   * 붙임줄로 이어진 음은 마디를 넘어도 앞 음을 따른다.
+   * 반환: Map(event -> [{p, acc, alter, tiedFrom}])
+   */
+  function resolvePitches(score) {
+    const out = new Map();
+    for (const staff of STAFFS) {
+      let prev = null;
+      for (const measure of score.measures) {
+        const carried = {};
+        for (const ev of measure[staff]) {
+          if (ev.rest) { prev = null; continue; }
+          const list = ev.pitches.map(({ p, acc }) => {
+            const tied = prev && prev.ev.tie ? prev.list.find((x) => x.p === p) : null;
+            let alter;
+            if (acc !== null && acc !== undefined) alter = acc;
+            else if (tied) alter = tied.alter;
+            else if (p in carried) alter = carried[p];
+            else alter = keyAlter(score.key, p % 7);
+            carried[p] = alter;
+            return { p, acc: acc ?? null, alter, tiedFrom: !!tied && tied.alter === alter };
+          });
+          out.set(ev, list);
+          prev = { ev, list };
+        }
+      }
+    }
+    return out;
+  }
+
+  const midiOf = (p, alter) => 12 * (Math.floor(p / 7) + 1) + SEMITONES[p % 7] + alter;
+
+  /** 재생 일정 생성. startMeasure부터 endMeasure까지(생략하면 곡 끝). 시간 단위는 초. */
+  function buildPlayback(score, startMeasure = 0, endMeasure = null) {
+    const cap = capacity(score.timeSig);
+    const secPerTick = 60 / score.tempo / 16;
+    const pitches = resolvePitches(score);
+
+    let last = -1;
+    score.measures.forEach((m, i) => { if (m.rh.length || m.lh.length || m.chords?.length) last = i; });
+    if (endMeasure !== null) last = endMeasure;
+    const segments = chordSegments(score);
+
+    // 모든 음표의 절대 위치(tick)
+    const items = [];
+    const dyns = [];
+    for (let mi = 0; mi <= last; mi++) {
+      for (const staff of STAFFS) {
+        let t = mi * cap;
+        score.measures[mi][staff].forEach((ev, i) => {
+          const len = eventTicks(ev);
+          items.push({ ev, staff, mi, i, start: t, end: t + len });
+          if (ev.dyn) dyns.push({ t, level: DYNAMICS[ev.dyn] });
+          t += len;
+        });
+      }
+    }
+    dyns.sort((a, b) => a.t - b.t);
+    const levelAt = (t) => dyns.reduce((level, d) => (d.t <= t ? d.level : level), DYNAMICS.mf);
+
+    // 왼손을 적지 않은 마디는 코드를 왼손으로 친다
+    const chords = [];
+    for (let mi = 0; mi <= last; mi++) {
+      for (const seg of segments[mi]) {
+        chords.push({
+          ...seg, mi, start: mi * cap + seg.t, end: mi * cap + seg.end,
+          sound: !score.measures[mi].lh.length,
+        });
+      }
+    }
+
+    // 늘임표: 해당 구간의 시간을 양손 모두 늘린다
+    const total = (last + 1) * cap;
+    const marks = [...new Set([0, total, ...[...items, ...chords].flatMap((x) => [x.start, x.end])])].sort((a, b) => a - b);
+    const timeAt = new Map([[0, 0]]);
+    let acc = 0;
+    for (let k = 1; k < marks.length; k++) {
+      const a = marks[k - 1], b = marks[k];
+      const held = items.some((x) => x.ev.art.fermata && x.start <= a && x.end >= b);
+      acc += (b - a) * secPerTick * (held ? 1.8 : 1);
+      timeAt.set(b, acc);
+    }
+
+    const offset = startMeasure * cap;
+    const t0 = timeAt.get(offset) ?? acc;
+    const notes = [];
+    const marksOut = [];
+    for (const staff of STAFFS) {
+      const open = new Map(); // 붙임줄로 이어지는 중인 음 (midi -> note)
+      for (const x of items.filter((it) => it.staff === staff)) {
+        if (x.start < offset) continue;
+        const start = timeAt.get(x.start) - t0;
+        const end = timeAt.get(x.end) - t0;
+        marksOut.push({ id: `${x.mi}:${staff}:${x.i}`, start, end });
+        if (x.ev.rest) { open.clear(); continue; }
+
+        const art = x.ev.art;
+        let vel = levelAt(x.start);
+        if (art.accent) vel *= 1.45;
+        if (art.marcato) vel *= 1.65;
+        let gate = 0.95;
+        if (art.tenuto) gate = 1.0;
+        if (art.marcato) gate = 0.75;
+        if (art.staccato) gate = art.tenuto ? 0.7 : 0.4;
+
+        const next = new Map();
+        for (const { p, alter } of pitches.get(x.ev)) {
+          const midi = midiOf(p, alter);
+          let note = open.get(midi);
+          if (note) note.dur = start - note.start + (end - start) * gate;
+          else {
+            note = { midi, start, dur: (end - start) * gate, vel };
+            notes.push(note);
+          }
+          if (x.ev.tie) {
+            note.dur = end - note.start;
+            next.set(midi, note);
+          }
+        }
+        open.clear();
+        next.forEach((v, k) => open.set(k, v));
+      }
+    }
+    for (const x of chords) {
+      if (x.start < offset) continue;
+      const start = timeAt.get(x.start) - t0;
+      const end = timeAt.get(x.end) - t0;
+      if (x.k >= 0) marksOut.push({ id: `chord:${x.mi}:${x.k}`, start, end });
+      if (!x.sound) continue;
+      for (const midi of parseChord(x.name).midis) {
+        notes.push({ midi, start, dur: (end - start) * 0.95, vel: levelAt(x.start) * 0.7 });
+      }
+    }
+    notes.sort((a, b) => a.start - b.start);
+    return { notes, marks: marksOut, length: Math.max(0, acc - t0) };
+  }
+
+  /** 저장 파일을 검사해서 안전한 악보 객체로 만든다. 형식이 틀리면 예외. */
+  function sanitize(data) {
+    if (!data || !Array.isArray(data.measures)) throw new Error('악보 파일 형식이 아닙니다.');
+    const score = newScore();
+    score.title = String(data.title ?? '');
+    score.composer = String(data.composer ?? '');
+    score.tempo = Math.min(300, Math.max(20, Number(data.tempo) || 100));
+    if (TIME_SIGS.includes(data.timeSig)) score.timeSig = data.timeSig;
+    if (Object.prototype.hasOwnProperty.call(KEYS, data.key)) score.key = data.key;
+    const cap = capacity(score.timeSig);
+    score.measures = data.measures.map((m) => {
+      const out = emptyMeasure();
+      for (const staff of STAFFS) {
+        let used = 0;
+        for (const e of Array.isArray(m?.[staff]) ? m[staff] : []) {
+          if (!Object.prototype.hasOwnProperty.call(DUR_TICKS, e?.dur)) continue;
+          const [lo, hi] = RANGE[staff];
+          const list = (Array.isArray(e.pitches) ? e.pitches : [])
+            .filter((n) => Number.isInteger(n?.p) && n.p >= lo && n.p <= hi)
+            .map((n) => ({ p: n.p, acc: [-1, 0, 1].includes(n.acc) ? n.acc : null }))
+            .sort((a, b) => a.p - b.p);
+          const ev = {
+            dur: e.dur, dot: !!e.dot, rest: !!e.rest || !list.length, pitches: [],
+            art: Object.fromEntries(ARTS.map((a) => [a, !!e.art?.[a]])),
+            dyn: Object.prototype.hasOwnProperty.call(DYNAMICS, e.dyn) ? e.dyn : '',
+            tie: !!e.tie,
+          };
+          if (!ev.rest) ev.pitches = list;
+          if (used + eventTicks(ev) > cap) break;
+          used += eventTicks(ev);
+          out[staff].push(ev);
+        }
+      }
+      for (const x of Array.isArray(m?.chords) ? m.chords : []) {
+        const chord = parseChord(x?.name);
+        if (chord && Number.isInteger(x.t) && x.t >= 0 && x.t < cap && !out.chords.some((y) => y.t === x.t)) {
+          out.chords.push({ t: x.t, name: chord.name });
+        }
+      }
+      out.chords.sort((a, b) => a.t - b.t);
+      return out;
+    });
+    if (!score.measures.length) score.measures = [emptyMeasure()];
+    return score;
+  }
+
+  const api = {
+    DUR_TICKS, STAFFS, STEPS, KEYS, TIME_SIGS, DYNAMICS, ARTS, RANGE,
+    eventTicks, usedTicks, capacity, emptyMeasure, newScore, keyAlter,
+    resolvePitches, midiOf, parseChord, chordSegments, buildPlayback, sanitize,
+  };
+  if (typeof module !== 'undefined') module.exports = api;
+  else root.Model = api;
+})(this);
