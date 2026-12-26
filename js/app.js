@@ -636,6 +636,42 @@
     }
   }
 
+  const LOCAL = 'http://localhost:8123/';
+  const onServer = location.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(location.hostname);
+  const onFile = location.protocol === 'file:';
+
+  async function post(url, body) {
+    let response;
+    try { response = await fetch(url, { method: 'POST', body }); } catch (e) {
+      throw new Error('저장 프로그램이 꺼져 있습니다. ‘createscore 실행.bat’을 다시 실행하세요.');
+    }
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error);
+    return result;
+  }
+
+  /** index.html을 직접 연 경우: 파일을 쓸 수 없으므로 실행 중인 저장 프로그램으로 악보를 옮긴다 */
+  async function moveToServer() {
+    try { await fetch(LOCAL + 'api/ping', { mode: 'no-cors' }); } catch (e) {
+      toast('저장하려면 createscore 폴더의 ‘createscore 실행.bat’을 더블클릭한 뒤 다시 누르세요.');
+      return;
+    }
+    location.href = LOCAL + '#import=' + encodeURIComponent(JSON.stringify(state.score));
+  }
+
+  /** 저장 프로그램으로 옮겨 온 악보 받기 */
+  function receiveImport() {
+    if (!onServer || !location.hash.startsWith('#import=')) return;
+    const data = location.hash.slice('#import='.length);
+    window.history.replaceState(null, '', location.pathname);
+    try {
+      replaceScore(M.sanitize(JSON.parse(decodeURIComponent(data))));
+      toast('악보를 가져왔습니다. 저장(Ctrl+S)을 누르면 scores 폴더에 저장됩니다.');
+    } catch (e) {
+      toast('악보를 가져오지 못했습니다: ' + e.message);
+    }
+  }
+
   let saving = false;
   /** scores 폴더에 저장하는 공통 처리. task(dir)에서 dir이 null이면 다운로드로 대신한다 */
   async function withFolder(label, task) {
@@ -667,9 +703,27 @@
     return (await (await dir.getFileHandle(name)).getFile()).text();
   }
 
+  async function serverTask(label, task) {
+    if (saving) return;
+    saving = true;
+    try { await task(); } catch (e) {
+      console.error(e);
+      toast(`${label}에 실패했습니다: ${e.message}`);
+    } finally {
+      saving = false;
+    }
+  }
+
+  const serverSave = () => serverTask('저장', async () => {
+    const { name, created } = await post('api/save', JSON.stringify(state.score));
+    toast(`${created ? '저장' : '업데이트'}했습니다: scores/${name}`);
+  });
+
   /** 저장: 같은 곡의 파일을 업데이트하고, 내용이 바뀌었으면 history 폴더에도 한 부 남긴다 */
   function saveFile() {
     window.Versions.add(state.score, 'save');
+    if (onFile) return moveToServer();
+    if (onServer) return serverSave();
     const P = window.ScorePdf;
     const score = JSON.parse(JSON.stringify(state.score));
     const base = P.fileName(score.title);
@@ -705,6 +759,17 @@
 
   function savePdf() {
     stopPlay();
+    if (onFile) return moveToServer();
+    if (onServer) {
+      window.Versions.add(state.score, 'save');
+      return serverTask('PDF 저장', async () => {
+        const id = state.score.id;
+        await post('api/save', JSON.stringify(state.score));
+        const blob = await window.ScorePdf.build(state.score, state.view.systems);
+        const { name } = await post(`api/pdf?id=${encodeURIComponent(id)}`, blob);
+        toast(`PDF를 저장했습니다: scores/${name}`);
+      });
+    }
     const P = window.ScorePdf;
     const base = P.fileName(state.score.title);
     const id = state.score.id;
@@ -931,7 +996,9 @@
   });
 
   state.cursor = endCursor();
+  save();
   window.Versions.add(state.score, 'auto');
   draw();
   syncControls();
+  receiveImport();
 })();
