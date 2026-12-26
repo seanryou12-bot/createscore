@@ -29,7 +29,8 @@ details[open] { flex-basis: 100%; }
 .system svg { display: block; width: 100%; height: auto; user-select: none; }
 .adding .system svg { cursor: crosshair; }
 body:not(.adding) .note { cursor: pointer; }
-#add-note { font-weight: bold; }
+#add-note, #add-rest { font-weight: bold; }
+kbd { font: 10px Consolas, monospace; font-weight: normal; border: 1px solid currentColor; border-radius: 3px; padding: 0 3px; opacity: .6; }
 #beats { border-radius: 0; margin-left: -1px; }
 
 .placeholder { opacity: .25; }

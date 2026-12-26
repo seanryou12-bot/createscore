@@ -7,8 +7,8 @@
 
   const state = {
     score: load(),
-    adding: false,                  // '음표 추가'가 켜져 있을 때만 입력
-    pen: { dur: 'q', dot: false, rest: false, acc: null, art: blankArt(), dyn: '', tie: false },
+    adding: false,                  // 'note' | 'rest' | false: 켜져 있을 때만 클릭으로 입력
+    pen: { dur: 'q', dot: false, acc: null, art: blankArt(), dyn: '', tie: false },
     sel: null,                      // {mi, staff, i}
     cursor: null,                   // 글자 커서처럼 {mi, staff, i}: i번째 음표 앞
     range: null,                    // 선택한 마디 {from, to}
@@ -267,19 +267,19 @@
     const cur = ev || state.pen;
     const acc = ev ? (ev.pitches.length && ev.pitches.every((n) => n.acc === ev.pitches[0].acc) ? ev.pitches[0].acc : null) : state.pen.acc;
     const press = (el, on) => el.setAttribute('aria-pressed', String(!!on));
-    press($('#add-note'), state.adding);
-    document.body.classList.toggle('adding', state.adding);
+    press($('#add-note'), state.adding === 'note');
+    press($('#add-rest'), state.adding === 'rest');
+    document.body.classList.toggle('adding', !!state.adding);
     $('#beats').value = `${cur.dur}|${cur.dot ? 1 : 0}`;
     document.querySelectorAll('[data-dur]').forEach((b) => press(b, b.dataset.dur === cur.dur));
     document.querySelectorAll('[data-art]').forEach((b) => press(b, cur.art[b.dataset.art]));
     document.querySelectorAll('[data-acc]').forEach((b) => press(b, String(acc) === b.dataset.acc));
     press($('#dot'), cur.dot);
-    press($('#rest'), cur.rest);
     press($('#tie'), cur.tie);
     $('#dyn').value = cur.dyn;
     const c = state.cursor;
     let target = `커서: ${c.mi + 1}마디 ${c.staff === 'rh' ? '오른손' : '왼손'} · Backspace: 앞 음표 삭제`;
-    if (state.adding) target = `음표 추가 중 (Esc: 끄기) · ${target}`;
+    if (state.adding) target = `${state.adding === 'rest' ? '쉼표' : '음표'} 추가 중 (Esc: 끄기) · ${target}`;
     if (ev) {
       const used = M.usedTicks(s.measures[state.sel.mi][state.sel.staff]);
       target = `선택한 음표 수정 중 · ${state.sel.mi + 1}마디 ${used / 16} / ${M.capacity(s.timeSig) / 16}박 (Delete/Backspace: 삭제)`;
@@ -345,7 +345,7 @@
     if (hit >= 0) {
       const ev = events[hit];
       if (!ev.rest && ev.pitches.some((n) => n.p === p)) { select({ mi, staff, i: hit }); return; }
-      if (state.pen.rest) { select({ mi, staff, i: hit }); return; }
+      if (state.adding === 'rest') { select({ mi, staff, i: hit }); return; }
       // 같은 위치의 다른 음높이 → 화음에 추가 (쉼표였다면 음표로)
       state.sel = null;
       change(() => {
@@ -358,7 +358,7 @@
       return;
     }
 
-    insert(mi, staff, index, p);
+    insert(mi, staff, index, p, state.adding === 'rest');
   }
 
   function select(sel) {
@@ -377,12 +377,13 @@
     if (list) window.Player.preview(list.map((n) => M.midiOf(n.p, n.alter)));
   }
 
-  function insert(mi, staff, index, p) {
+  function insert(mi, staff, index, p, rest = false, length = state.pen) {
     const pen = state.pen;
     const ev = {
-      dur: pen.dur, dot: pen.dot, rest: pen.rest,
-      pitches: pen.rest ? [] : [{ p, acc: pen.acc }],
-      art: { ...pen.art }, dyn: pen.dyn, tie: pen.tie && !pen.rest,
+      dur: length.dur, dot: length.dot, rest,
+      pitches: rest ? [] : [{ p, acc: pen.acc }],
+      art: rest ? { ...blankArt(), fermata: pen.art.fermata } : { ...pen.art },
+      dyn: rest ? '' : pen.dyn, tie: !rest && pen.tie,
     };
     const cap = M.capacity(state.score.timeSig);
     state.sel = null;
@@ -400,7 +401,7 @@
     });
     if (ok) {
       // 셈여림은 한 번만 적용
-      state.pen.dyn = '';
+      if (!rest) state.pen.dyn = '';
       syncControls();
       hear(ev);
     }
@@ -451,20 +452,12 @@
     if (next) setLength(next);
   }
 
-  function toggleAdding(on = !state.adding) {
-    state.adding = on;
+  function toggleAdding(mode) {
+    state.adding = state.adding === mode ? false : mode;
     state.sel = null;
     markSelection();
     syncControls();
     placeCaret();
-  }
-
-  function setRest(t, isEvent) {
-    const on = !t.rest;
-    t.rest = on;
-    if (!isEvent) return;
-    if (on) { t.pitches = []; t.tie = false; }
-    else t.pitches = [{ p: state.sel.staff === 'rh' ? 34 : 22, acc: null }];
   }
 
   function deleteSelected() {
@@ -496,18 +489,34 @@
     if (flat[k + dir]) select(flat[k + dir]);
   }
 
-  /** 키보드 입력: 커서 위치에 넣고, 마디 끝에서 자리가 없으면 다음 마디로 */
-  function typeNote(letter) {
+  /** 커서 위치에 length를 넣을 자리. 마디 끝에서 자리가 없으면 다음 마디로 */
+  function findSlot(length) {
     let { mi, staff, i } = state.cursor;
     const cap = M.capacity(state.score.timeSig);
-    const need = M.eventTicks(state.pen);
-    if (need > cap) { toast('이 박자에는 너무 긴 음표입니다.'); return; }
+    const need = M.eventTicks(length);
+    if (need > cap) { toast('이 박자에는 너무 긴 길이입니다.'); return null; }
     const full = (k) => k < state.score.measures.length && M.usedTicks(eventsAt(k, staff)) + need > cap;
     if (full(mi)) {
-      if (i < eventsAt(mi, staff).length) { toast('마디에 남은 박자가 부족합니다.'); return; }
+      if (i < eventsAt(mi, staff).length) { toast('마디에 남은 박자가 부족합니다.'); return null; }
       do mi++; while (full(mi));
       i = 0;
     }
+    return { mi, staff, i };
+  }
+
+  /** 쉼표 단축키·버튼: 커서 위치에 바로 넣는다 */
+  function typeRest(dur) {
+    const length = { dur, dot: state.pen.dot };
+    const slot = findSlot(length);
+    if (!slot) return;
+    insert(slot.mi, slot.staff, slot.i, 0, true, length);
+    placeCaret(true);
+  }
+
+  function typeNote(letter) {
+    const slot = findSlot(state.pen);
+    if (!slot) return;
+    const { mi, staff, i } = slot;
 
     // 직전 음에서 가장 가까운 옥타브를 고른다
     let ref = staff === 'rh' ? 32 : 24;
@@ -667,7 +676,9 @@
     change(() => { state.score.timeSig = next; });
   });
 
-  $('#add-note').addEventListener('click', () => toggleAdding());
+  $('#add-note').addEventListener('click', () => toggleAdding('note'));
+  $('#add-rest').addEventListener('click', () => toggleAdding('rest'));
+  document.querySelectorAll('[data-rest]').forEach((b) => b.addEventListener('click', () => typeRest(b.dataset.rest)));
   const BEAT_NAMES = { w: '온', h: '2분', q: '4분', 8: '8분', 16: '16분', 32: '32분' };
   for (const l of LENGTHS) {
     const name = `${l.dot ? '점' : ''}${BEAT_NAMES[l.dur]}음표`;
@@ -695,7 +706,6 @@
     if (ev) hear(ev);
   }));
   $('#dot').addEventListener('click', () => edit((t) => { t.dot = !t.dot; }));
-  $('#rest').addEventListener('click', () => edit(setRest));
   $('#tie').addEventListener('click', () => edit((t, isEvent) => {
     if (isEvent && t.rest) return false;
     t.tie = !t.tie;
@@ -751,13 +761,15 @@
     }
     if (e.altKey) return;
     const durKeys = { 1: 'w', 2: 'h', 3: 'q', 4: '8', 5: '16', 6: '32' };
-    if (durKeys[k]) edit((t) => { t.dur = durKeys[k]; });
+    const digit = /^Digit([1-6])$/.exec(code);
+    if (e.shiftKey && digit) { e.preventDefault(); typeRest(durKeys[digit[1]]); }
+    else if (durKeys[k]) edit((t) => { t.dur = durKeys[k]; });
     else if (k === '.') edit((t) => { t.dot = !t.dot; });
-    else if (letter === 'r') edit(setRest);
+    else if (letter === 'r') toggleAdding('rest');
     else if (letter === 't') $('#tie').click();
-    else if (letter === 'n') toggleAdding();
+    else if (letter === 'n') toggleAdding('note');
     else if ('abcdefg'.includes(letter) && letter.length === 1) {
-      if (state.adding) typeNote(letter);
+      if (state.adding === 'note') typeNote(letter);
       else toast('‘음표 추가’를 켜면 입력할 수 있습니다. (N 키)');
     }
     else if (k === ' ') { e.preventDefault(); playKey(); }
@@ -765,7 +777,7 @@
       closeChord();
       if (state.sel) select(null);
       else if (state.range) { state.range = null; markRange(); }
-      else toggleAdding(false);
+      else if (state.adding) toggleAdding(state.adding);
     }
     else if (k === 'delete' || k === 'backspace') {
       e.preventDefault();
