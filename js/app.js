@@ -746,6 +746,11 @@
   function saveFile() {
     window.Versions.add(state.score, 'save');
     if (onFile) return moveToServer();
+    if (window.Cloud.configured()) {
+      if (window.Cloud.user) return cloudSave();
+      // 인터넷 주소에서는 저장하려면 로그인이 필요하다
+      if (!onServer) return openLogin('저장하려면 로그인하세요.');
+    }
     if (onServer) return serverSave();
     const P = window.ScorePdf;
     const score = JSON.parse(JSON.stringify(state.score));
@@ -808,6 +813,117 @@
       try { localStorage.setItem(PDF_OWNERS, JSON.stringify({ ...owners, [name]: id })); } catch (e) { /* 다음에 다시 묻는다 */ }
       toast(`${dir.name} 폴더에 PDF를 저장했습니다: ${name}`);
     });
+  }
+
+  // ───── 계정 ─────
+  const Cloud = window.Cloud;
+
+  /** 계정에 저장한다. 내 PC에서 실행 중이면 scores 폴더에도 함께 저장한다 */
+  const cloudSave = () => serverTask('저장', async () => {
+    const score = JSON.parse(JSON.stringify(state.score));
+    const result = await Cloud.save(score, (when) => confirm(
+      `이 곡은 다른 기기에서 ${when.toLocaleString('ko-KR')}에 저장되었습니다. 지금 화면의 악보로 덮어쓸까요?\n(이전 내용은 “내 악보”의 이전 버전에 남습니다)`)).catch((e) => { throw new Error(Cloud.explain(e)); });
+    if (result === 'cancelled') { toast('저장을 취소했습니다.'); return; }
+    let local = '';
+    if (onServer) {
+      try { local = ` · scores/${(await post('api/save', JSON.stringify(score))).name}`; } catch (e) { local = ' · PC 저장은 실패'; }
+    }
+    toast(`${result === 'created' ? '계정에 저장' : '계정에 업데이트'}했습니다: ${score.title}${local}`);
+  });
+
+  function onUser(user) {
+    $('#login').hidden = !!user;
+    $('#logout').hidden = !user;
+    $('#my-scores').hidden = !user;
+    $('#account-name').textContent = user ? user.email || user.displayName || '' : '';
+  }
+
+  const startCloud = () => Cloud.start(onUser);
+
+  async function openLogin(message) {
+    if (onFile) { toast('로그인은 인터넷 사이트(github.io)나 ‘createscore 실행.bat’으로 연 화면에서 됩니다.'); return; }
+    if (!Cloud.configured()) { toast('계정 기능이 아직 설정되지 않았습니다. “계정 설정 방법.md”를 보세요.'); return; }
+    try { await startCloud(); } catch (e) { toast(Cloud.explain(e)); return; }
+    if (Cloud.user) return;
+    $('#login-message').textContent = message || '';
+    $('#login-box').showModal();
+  }
+
+  async function account(action, done) {
+    $('#login-message').textContent = '처리 중…';
+    try {
+      await action();
+      $('#login-message').textContent = done || '';
+      if (Cloud.user) {
+        $('#login-box').close();
+        $('#password').value = '';
+        toast('로그인했습니다. 저장을 누르면 계정에 저장됩니다.');
+      }
+    } catch (e) {
+      $('#login-message').textContent = Cloud.explain(e);
+    }
+  }
+
+  function openCloudScore(entry, saved) {
+    let score;
+    try { score = M.sanitize(JSON.parse(saved.data)); } catch (e) { toast('악보를 읽을 수 없습니다.'); return; }
+    $('#cloud').close();
+    Cloud.opened(entry); // 이전 버전을 열어도 최신 저장 시각을 본 것으로 한다
+    replaceScore(score);
+    toast(`“${score.title}”을(를) 열었습니다.`);
+  }
+
+  function cloudRow(text, buttons) {
+    const row = document.createElement('div');
+    row.className = 'version';
+    const info = document.createElement('span');
+    info.textContent = text;
+    const group = document.createElement('span');
+    for (const [label, action] of buttons) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = label;
+      button.addEventListener('click', () => Promise.resolve(action(row)).catch((e) => toast(Cloud.explain(e))));
+      group.appendChild(button);
+    }
+    row.append(info, group);
+    return row;
+  }
+
+  async function showCloud() {
+    const box = $('#cloud-list');
+    box.textContent = '불러오는 중…';
+    $('#cloud').showModal();
+    try {
+      const all = await Cloud.list();
+      box.textContent = all.length ? '' : '아직 계정에 저장한 악보가 없습니다. 저장(Ctrl+S)을 눌러 보세요.';
+      const when = (time) => new Date(time).toLocaleString('ko-KR');
+      for (const entry of all) {
+        box.appendChild(cloudRow(`${entry.title || '제목 없는 곡'}${entry.composer ? ` · ${entry.composer}` : ''} · ${when(entry.updatedAt)}`, [
+          ['열기', () => openCloudScore(entry, entry)],
+          ['이전 버전', async (row) => {
+            if (row.nextElementSibling?.classList.contains('older')) { row.nextElementSibling.remove(); return; }
+            const older = document.createElement('div');
+            older.className = 'older';
+            const versions = await Cloud.versions(entry.id);
+            if (!versions.length) older.textContent = '이전 버전이 없습니다.';
+            for (const v of versions) older.appendChild(cloudRow(`${when(v.updatedAt)} · ${v.title}`, [['열기', () => openCloudScore(entry, v)]]));
+            row.after(older);
+          }],
+          ['삭제', async () => {
+            if (!confirm(`“${entry.title}”을(를) 계정에서 삭제할까요? 되돌릴 수 없습니다.`)) return;
+            await Cloud.remove(entry.id);
+            showCloudAgain();
+          }],
+        ]));
+      }
+    } catch (e) {
+      box.textContent = '목록을 불러오지 못했습니다: ' + Cloud.explain(e);
+    }
+  }
+  function showCloudAgain() {
+    $('#cloud').close();
+    showCloud();
   }
 
   // ───── 버전 기록 ─────
@@ -970,6 +1086,22 @@
     if (confirm('예제 곡을 불러올까요? (되돌리기로 복구할 수 있습니다)')) replaceScore(M.sanitize(window.exampleScore()));
   });
   $('#export').addEventListener('click', saveFile);
+  $('#login').addEventListener('click', () => openLogin());
+  $('#logout').addEventListener('click', () => Cloud.signOut().then(() => toast('로그아웃했습니다.')));
+  $('#my-scores').addEventListener('click', showCloud);
+  $('#cloud-close').addEventListener('click', () => $('#cloud').close());
+  $('#login-close').addEventListener('click', () => $('#login-box').close());
+  $('#google-login').addEventListener('click', () => account(Cloud.signInGoogle));
+  $('#login-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    account(() => Cloud.signIn($('#email').value, $('#password').value));
+  });
+  $('#signup').addEventListener('click', () => {
+    if ($('#login-form').reportValidity()) account(() => Cloud.signUp($('#email').value, $('#password').value));
+  });
+  $('#reset-password').addEventListener('click', () => {
+    if ($('#email').reportValidity()) account(() => Cloud.resetPassword($('#email').value), '비밀번호 재설정 메일을 보냈습니다.');
+  });
   $('#versions').addEventListener('click', showHistory);
   $('#history-close').addEventListener('click', () => $('#history').close());
   window.addEventListener('pagehide', () => window.Versions.add(state.score, 'auto'));
@@ -986,10 +1118,10 @@
   document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.code === 'KeyS') {
       e.preventDefault();
-      if (!$('#history').open) saveFile();
+      if (!document.querySelector('dialog[open]')) saveFile();
       return;
     }
-    if ($('#history').open || e.target.closest('input, select, textarea')) return;
+    if (document.querySelector('dialog[open]') || e.target.closest('input, select, textarea')) return;
     const k = e.key.toLowerCase();
     const code = e.code; // 한글 입력 상태에서도 동작하도록 물리 키를 사용
     const letter = /^Key[A-Z]$/.test(code) ? code[3].toLowerCase() : k;
@@ -1039,4 +1171,5 @@
   draw();
   syncControls();
   receiveImport();
+  if (Cloud.configured() && !onFile) startCloud().catch((e) => toast(Cloud.explain(e)));
 })();

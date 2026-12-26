@@ -1,0 +1,9 @@
+// 각 사용자는 자기 악보만 읽고 쓸 수 있다
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /users/{uid}/{document=**} {
+      allow read, write: if request.auth != null && request.auth.uid == uid;
+    }
+  }
+}
