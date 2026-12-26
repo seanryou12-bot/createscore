@@ -33,7 +33,7 @@ body:not(.adding) .note { cursor: pointer; }
 #beats { border-radius: 0; margin-left: -1px; }
 
 .placeholder { opacity: .25; }
-.by-chord { display: none; }
+.ghost { opacity: .28; pointer-events: none; }
 #sheet { position: relative; }
 .lane-line { stroke: #9aa6d0; stroke-width: 1; stroke-dasharray: 3 4; pointer-events: none; }
 .lane, .chord, .range, .mnum rect, .mnum text { stroke: none; }
@@ -70,6 +70,6 @@ body:not(.adding) .note { cursor: pointer; }
   #sheet { width: 100%; margin: 0; padding: 0; box-shadow: none; }
   .system { break-inside: avoid; }
   .placeholder { opacity: 1; }
-  .caret, .lane, .lane-line, .range, .count { display: none; }
+  .caret, .lane, .lane-line, .range, .count, .ghost { display: none; }
   .note.selected *, .note.playing * { fill: #000; stroke: #000; }
 }

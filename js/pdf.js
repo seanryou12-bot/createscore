@@ -12,7 +12,7 @@
   /** 화면용 SVG를 인쇄용 이미지로 바꾼다 */
   function toImage(system, width, height) {
     const svg = system.svg.cloneNode(true);
-    svg.querySelectorAll('.lane, .lane-line, .range, .caret, .by-chord, .count').forEach((el) => el.remove());
+    svg.querySelectorAll('.lane, .lane-line, .range, .caret, .count, .ghost').forEach((el) => el.remove());
     const set = (selector, attrs) => svg.querySelectorAll(selector).forEach((el) => {
       for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
     });

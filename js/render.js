@@ -76,14 +76,66 @@
     return a[to] + ratio * (b[to] - a[to]);
   }
 
-  function buildMeasure(score, mi, resolved) {
+  const SIGN = { '-2': 'bb', '-1': 'b', 0: 'n', 1: '#', 2: '##' };
+  const PIECES = Object.keys(M.DUR_TICKS)
+    .flatMap((dur) => [true, false].map((dot) => ({ dur, dot, ticks: M.eventTicks({ dur, dot }) })))
+    .sort((a, b) => b.ticks - a.ticks);
+
+  /** 코드 구간들을 음표로 만든다. 한 음표로 못 적는 길이는 나눠서 붙임줄로 잇는다 */
+  function chordNotes(score, segments) {
+    const tickables = [], notes = [], ties = [];
+    const carried = {}; // 마디 안에서 유지되는 임시표
+    let tick = 0;
+    for (const seg of segments) {
+      tickables.push(...ghostsFor(seg.t - tick));
+      const chord = M.parseChord(seg.name);
+      let left = seg.end - seg.t;
+      let previous = null;
+      while (left > 0) {
+        const piece = PIECES.find((x) => x.ticks <= left);
+        if (!piece) break;
+        const note = new VF.StaveNote({
+          clef: 'bass', auto_stem: true,
+          duration: piece.dur + (piece.dot ? 'd' : ''),
+          keys: chord.notes.map(({ p, alter }) => {
+            const sign = alter ? SIGN[alter] : '';
+            return `${M.STEPS[p % 7]}${sign}/${Math.floor(p / 7)}`;
+          }),
+        });
+        if (piece.dot) VF.Dot.buildAndAttach([note], { all: true });
+        if (!previous) {
+          chord.notes.forEach(({ p, alter }, i) => {
+            const current = p in carried ? carried[p] : M.keyAlter(score.key, p % 7);
+            if (alter !== current) note.addModifier(new VF.Accidental(SIGN[alter]), i);
+            carried[p] = alter;
+          });
+        } else {
+          const indices = chord.notes.map((_, i) => i);
+          ties.push({ first_note: previous, last_note: note, first_indices: indices, last_indices: indices });
+        }
+        previous = note;
+        notes.push(note);
+        tickables.push(note);
+        left -= piece.ticks;
+      }
+      tick = seg.end;
+    }
+    return { tickables, notes, ties };
+  }
+
+  function buildMeasure(score, mi, resolved, segments) {
     const [num, den] = score.timeSig.split('/').map(Number);
     const cap = M.capacity(score.timeSig);
     const out = {};
     for (const staff of M.STAFFS) {
       const events = score.measures[mi][staff];
       let notes, tickables, beams = [];
-      if (!events.length) {
+      if (!events.length && staff === 'lh' && segments[mi].length) {
+        const chords = chordNotes(score, segments[mi]);
+        notes = [];
+        tickables = chords.tickables;
+        out.chords = chords;
+      } else if (!events.length) {
         const rest = new VF.StaveNote({
           clef: CLEF[staff], keys: [staff === 'rh' ? 'd/5' : 'f/3'], duration: 'wr', align_center: true,
         });
@@ -121,20 +173,25 @@
     return t.getNoteStartX() - t.getX();
   }
 
-  function minWidth(score, mi, resolved) {
-    const b = buildMeasure(score, mi, resolved);
+  function minWidth(score, mi, resolved, segments) {
+    const b = buildMeasure(score, mi, resolved, segments);
     const f = new VF.Formatter();
     f.joinVoices([b.rh.voice]).joinVoices([b.lh.voice]);
     const w = f.preCalculateMinTotalWidth([b.rh.voice, b.lh.voice]);
-    return Math.max(MIN_MEASURE, Math.ceil(w) + 36, (score.measures[mi].chords?.length || 0) * 48 + 36);
+    // 이웃한 코드 이름이 겹치지 않을 만큼 넓힌다
+    const chords = score.measures[mi].chords || [];
+    const cap = M.capacity(score.timeSig);
+    const forChords = chords.slice(1).reduce((need, next, i) => Math.max(need,
+      ((chords[i].name.length * 9 + 14) * cap) / (next.t - chords[i].t) + 30), 0);
+    return Math.max(MIN_MEASURE, Math.ceil(w) + 36, Math.min(560, Math.ceil(forChords)));
   }
 
-  function layout(score, resolved) {
+  function layout(score, resolved, segments) {
     const avail = WIDTH - LEFT - RIGHT;
     const systems = [];
     let cur = null;
     score.measures.forEach((_, mi) => {
-      const w = minWidth(score, mi, resolved);
+      const w = minWidth(score, mi, resolved, segments);
       if (!cur || cur.total + w > avail) {
         const head = headWidth(score, mi === 0);
         cur = { head, total: head, items: [] };
@@ -181,7 +238,7 @@
     const segments = M.chordSegments(score);
     const cap = M.capacity(score.timeSig);
 
-    for (const sys of layout(score, resolved)) {
+    for (const sys of layout(score, resolved, segments)) {
       const room = verticalRoom(score, sys.items);
       const trebleY = 5 + room.top;
       const bassY = trebleY + 140 + room.mid;
@@ -217,7 +274,7 @@
         const endType = mi === score.measures.length - 1
           ? VF.StaveConnector.type.BOLD_DOUBLE_RIGHT : VF.StaveConnector.type.SINGLE_RIGHT;
         new VF.StaveConnector(treble, bass).setType(endType).setContext(ctx).draw();
-        const b = buildMeasure(score, mi, resolved);
+        const b = buildMeasure(score, mi, resolved, segments);
         const noteStart = Math.max(treble.getNoteStartX(), bass.getNoteStartX());
         treble.setNoteStartX(noteStart);
         bass.setNoteStartX(noteStart);
@@ -235,9 +292,14 @@
           b[staff].voice.draw(ctx, stave);
           b[staff].beams.forEach((beam) => beam.setContext(ctx).draw());
           const empty = b[staff + 'Empty'];
-          // 코드가 왼손을 대신하는 마디에는 온쉼표를 보이지 않는다
-          const byChord = staff === 'lh' && segments[mi].length;
-          if (empty) empty.getSVGElement()?.classList.add(byChord ? 'by-chord' : 'placeholder');
+          if (empty) empty.getSVGElement()?.classList.add('placeholder');
+          if (staff === 'lh' && b.chords) {
+            b.chords.notes.forEach((note) => note.getSVGElement()?.classList.add('ghost'));
+            const group = ctx.openGroup();
+            group.classList.add('ghost');
+            b.chords.ties.forEach((tie) => new VF.StaveTie(tie).setContext(ctx).draw());
+            ctx.closeGroup();
+          }
           let tick = 0;
           b[staff].notes.forEach((note, i) => {
             const ev = score.measures[mi][staff][i];

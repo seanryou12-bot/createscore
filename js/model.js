@@ -38,6 +38,10 @@
   };
   const ACCIDENTAL = { '': 0, '#': 1, b: -1 };
 
+  // 근음에서의 반음 간격 -> 계이름 간격
+  const DEGREES = { 0: 0, 2: 1, 3: 2, 4: 2, 5: 3, 6: 4, 7: 4, 8: 4, 9: 5, 10: 6, 11: 6, 13: 8, 14: 8, 15: 8, 17: 10, 21: 12 };
+  const spelled = (p, midi) => ({ p, alter: midi - (12 * (Math.floor(p / 7) + 1) + SEMITONES[p % 7]) });
+
   /** 'Gm7', 'F#', 'C/E' 등을 해석한다. 알 수 없으면 null. midis는 근음을 3옥타브에 둔 기본 자리. */
   function parseChord(text) {
     const s = String(text ?? '').trim().replace(/♯/g, '#').replace(/♭/g, 'b').replace(/\s+/g, '');
@@ -49,13 +53,22 @@
     const base = 48 + pc(root, acc);
     const midis = QUALITIES[quality].map((n) => base + n);
     let name = root.toUpperCase() + acc + quality;
+    const rootP = 3 * 7 + STEPS.indexOf(root.toLowerCase());
+    const notes = QUALITIES[quality].map((n, i) => {
+      // 감7화음의 7음은 겹내림 7음으로 적는다
+      const degree = n === 9 && (quality === 'dim7' || quality === '°7') ? 6 : DEGREES[n];
+      return spelled(rootP + degree, midis[i]);
+    });
     if (bass) {
       let low = 36 + ((pc(bass, bassAcc) + 12) % 12);
       while (low + 12 < base) low += 12;
       midis.unshift(low);
+      const step = STEPS.indexOf(bass.toLowerCase());
+      const octave = Math.round((low - SEMITONES[step] - ACCIDENTAL[bassAcc]) / 12) - 1;
+      notes.unshift(spelled(octave * 7 + step, low));
       name += '/' + bass.toUpperCase() + bassAcc;
     }
-    return { name, midis };
+    return { name, midis, notes };
   }
 
   /** 마디별로 울리는 코드 구간. 코드는 다음 코드가 나올 때까지 이어진다. */
