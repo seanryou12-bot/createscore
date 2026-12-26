@@ -58,6 +58,7 @@
     }
   }
 
+  const keyName = (key) => `${key.replace('#', '♯').replace(/^(.)b$/, '$1♭')}장조`;
   const SVG_NS = 'http://www.w3.org/2000/svg';
   function svgEl(parent, tag, attrs, text) {
     const el = document.createElementNS(SVG_NS, tag);
@@ -67,22 +68,13 @@
     return el;
   }
 
-  /** (tick, x) 기준점 사이를 직선으로 잇는다 */
-  function interpolate(points, from, to, value) {
-    let k = 1;
-    while (k < points.length - 1 && value > points[k][from]) k++;
-    const a = points[k - 1], b = points[k];
-    const ratio = b[from] === a[from] ? 0 : (value - a[from]) / (b[from] - a[from]);
-    return a[to] + ratio * (b[to] - a[to]);
-  }
-
   const SIGN = { '-2': 'bb', '-1': 'b', 0: 'n', 1: '#', 2: '##' };
   const PIECES = Object.keys(M.DUR_TICKS)
     .flatMap((dur) => [true, false].map((dot) => ({ dur, dot, ticks: M.eventTicks({ dur, dot }) })))
     .sort((a, b) => b.ticks - a.ticks);
 
   /** 코드 구간들을 음표로 만든다. 한 음표로 못 적는 길이는 나눠서 붙임줄로 잇는다 */
-  function chordNotes(score, segments) {
+  function chordNotes(key, segments) {
     const tickables = [], notes = [], ties = [];
     const carried = {}; // 마디 안에서 유지되는 임시표
     let tick = 0;
@@ -105,7 +97,7 @@
         if (piece.dot) VF.Dot.buildAndAttach([note], { all: true });
         if (!previous) {
           chord.notes.forEach(({ p, alter }, i) => {
-            const current = p in carried ? carried[p] : M.keyAlter(score.key, p % 7);
+            const current = p in carried ? carried[p] : M.keyAlter(key, p % 7);
             if (alter !== current) note.addModifier(new VF.Accidental(SIGN[alter]), i);
             carried[p] = alter;
           });
@@ -131,7 +123,7 @@
       const events = score.measures[mi][staff];
       let notes, tickables, beams = [];
       if (!events.length && staff === 'lh' && segments[mi].length) {
-        const chords = chordNotes(score, segments[mi]);
+        const chords = chordNotes(M.keyOf(score, mi), segments[mi]);
         notes = [];
         tickables = chords.tickables;
         out.chords = chords;
@@ -155,21 +147,30 @@
     return out;
   }
 
-  function makeStaves(score, x, width, first, systemStart, trebleY, bassY) {
+  function makeStaves(score, x, width, mi, systemStart, trebleY, bassY) {
+    const key = M.keyOf(score, mi);
+    const before = mi > 0 ? M.keyOf(score, mi - 1) : key;
     const treble = new VF.Stave(x, trebleY, width);
     const bass = new VF.Stave(x, bassY, width);
     if (systemStart) {
       treble.addClef('treble');
       bass.addClef('bass');
-      if (score.key !== 'C') { treble.addKeySignature(score.key); bass.addKeySignature(score.key); }
-      if (first) { treble.addTimeSignature(score.timeSig); bass.addTimeSignature(score.timeSig); }
     }
+    // 조가 바뀌는 곳에는 이전 조표를 제자리표로 지우고 새 조표를 쓴다
+    if (key !== before) {
+      treble.addKeySignature(key, before);
+      bass.addKeySignature(key, before);
+    } else if (systemStart && key !== 'C') {
+      treble.addKeySignature(key);
+      bass.addKeySignature(key);
+    }
+    if (systemStart && mi === 0) { treble.addTimeSignature(score.timeSig); bass.addTimeSignature(score.timeSig); }
     VF.Stave.formatBegModifiers([treble, bass]);
     return [treble, bass];
   }
 
-  function headWidth(score, first) {
-    const [t] = makeStaves(score, 0, 300, first, true, 0, 0);
+  function headWidth(score, mi, systemStart = true) {
+    const [t] = makeStaves(score, 0, 300, mi, systemStart, 0, 0);
     return t.getNoteStartX() - t.getX();
   }
 
@@ -178,12 +179,9 @@
     const f = new VF.Formatter();
     f.joinVoices([b.rh.voice]).joinVoices([b.lh.voice]);
     const w = f.preCalculateMinTotalWidth([b.rh.voice, b.lh.voice]);
-    // 이웃한 코드 이름이 겹치지 않을 만큼 넓힌다
-    const chords = score.measures[mi].chords || [];
-    const cap = M.capacity(score.timeSig);
-    const forChords = chords.slice(1).reduce((need, next, i) => Math.max(need,
-      ((chords[i].name.length * 9 + 14) * cap) / (next.t - chords[i].t) + 30), 0);
-    return Math.max(MIN_MEASURE, Math.ceil(w) + 36, Math.min(560, Math.ceil(forChords)));
+    // 코드 4칸에 이름이 들어갈 만큼 넓힌다
+    const longest = Math.max(0, ...(score.measures[mi].chords || []).map((x) => x.name.length));
+    return Math.max(MIN_MEASURE, Math.ceil(w) + 36, longest ? (longest * 9 + 8) * 4 + 16 : 0);
   }
 
   function layout(score, resolved, segments) {
@@ -191,9 +189,12 @@
     const systems = [];
     let cur = null;
     score.measures.forEach((_, mi) => {
-      const w = minWidth(score, mi, resolved, segments);
-      if (!cur || cur.total + w > avail) {
-        const head = headWidth(score, mi === 0);
+      let w = minWidth(score, mi, resolved, segments);
+      // 줄 중간에서 조가 바뀌면 조표 자리만큼 더 필요하다
+      const keyRoom = mi > 0 && M.keyOf(score, mi) !== M.keyOf(score, mi - 1) ? headWidth(score, mi, false) : 0;
+      if (cur && cur.total + w + keyRoom <= avail) w += keyRoom;
+      else {
+        const head = headWidth(score, mi);
         cur = { head, total: head, items: [] };
         systems.push(cur);
       }
@@ -240,7 +241,7 @@
 
     for (const sys of layout(score, resolved, segments)) {
       const room = verticalRoom(score, sys.items);
-      const trebleY = 5 + room.top;
+      const trebleY = 9 + room.top;
       const bassY = trebleY + 140 + room.mid;
       const height = bassY + 120 + room.bottom;
 
@@ -258,13 +259,13 @@
 
       const info = { svg, width: WIDTH, height, measures: [] };
       const drawn = { rh: [], lh: [] };
-      const laneY = trebleY + 40 + 86 + room.low; // 두 보표 사이 코드 줄
+      const laneY = trebleY + 40 + 95 + room.low; // 두 보표 사이 코드 줄
       let x = LEFT;
 
       sys.items.forEach(({ mi, w }, k) => {
         const start = k === 0;
         const width = w + (start ? sys.head : 0);
-        const [treble, bass] = makeStaves(score, x, width, mi === 0, start, trebleY, bassY);
+        const [treble, bass] = makeStaves(score, x, width, mi, start, trebleY, bassY);
         treble.setContext(ctx).draw();
         bass.setContext(ctx).draw();
         if (start) {
@@ -287,7 +288,6 @@
           trebleTop: treble.getYForLine(0), bassTop: bass.getYForLine(0),
           rh: [], lh: [], laneY, top: trebleY + 14, bottom: bassY + 92,
         };
-        const points = new Map([[0, noteStart + 4], [cap, x + width - 6]]);
         for (const [staff, stave] of [['rh', treble], ['lh', bass]]) {
           b[staff].voice.draw(ctx, stave);
           b[staff].beams.forEach((beam) => beam.setContext(ctx).draw());
@@ -300,28 +300,39 @@
             b.chords.ties.forEach((tie) => new VF.StaveTie(tie).setContext(ctx).draw());
             ctx.closeGroup();
           }
-          let tick = 0;
           b[staff].notes.forEach((note, i) => {
             const ev = score.measures[mi][staff][i];
             const id = `${mi}:${staff}:${i}`;
             const el = note.getSVGElement();
             if (el) { el.classList.add('note'); el.dataset.id = id; elements.set(id, el); }
             measure[staff].push(note.getNoteHeadBeginX() + (note.getNoteHeadEndX() - note.getNoteHeadBeginX()) / 2);
-            if (tick > 0) points.set(tick, note.getNoteHeadBeginX());
-            tick += M.eventTicks(ev);
             drawn[staff].push({ note, ev, resolved: resolved.get(ev) });
           });
         }
-        measure.points = [...points].sort((p, q) => p[0] - q[0]);
-        // 코드 줄: 누를 수 있는 영역, 안내선, 코드 이름
-        svgEl(svg, 'line', { class: 'lane-line', x1: noteStart, x2: x + width - 4, y1: laneY + 4, y2: laneY + 4 });
-        svgEl(svg, 'rect', { class: 'lane', x: noteStart - 4, y: laneY - 11, width: x + width - noteStart, height: 22 });
+        // 코드 줄: 마디를 4칸으로 나눈다
+        const laneStart = noteStart - 4;
+        const laneWidth = x + width - 3 - laneStart;
+        for (let slot = 0; slot < 4; slot++) {
+          svgEl(svg, 'rect', {
+            class: 'lane', 'data-t': (cap / 4) * slot,
+            x: laneStart + (laneWidth / 4) * slot, y: laneY - 11, width: laneWidth / 4, height: 22,
+          });
+        }
         (score.measures[mi].chords || []).forEach((chord, n) => {
           const label = svgEl(svg, 'text', {
-            class: 'chord', x: interpolate(measure.points, 0, 1, chord.t), y: laneY, 'data-tick': chord.t,
+            class: 'chord', x: laneStart + 3 + (laneWidth * chord.t) / cap, y: laneY + 5, 'data-tick': chord.t,
           }, chord.name.replace(/#/g, '♯').replace(/(^|\/)([A-G])b/g, '$1$2♭'));
           elements.set(`chord:${mi}:${n}`, label);
         });
+        measure.laneStart = laneStart;
+        measure.laneWidth = laneWidth;
+        // 조옮김 표시: 값이 바뀌는 마디에만
+        const now = score.measures[mi], prev = score.measures[mi - 1];
+        const key = M.keyOf(score, mi);
+        if (prev ? now.shift !== prev.shift || key !== M.keyOf(score, mi - 1) && now.shift !== 0 : now.shift !== 0) {
+          const head = now.shift ? `${now.shift > 0 ? '+' : ''}${now.shift}키` : '원키';
+          svgEl(svg, 'text', { class: 'transpose', x: x + 4, y: treble.getYForLine(0) - 33 }, `${head} · ${keyName(key)}`);
+        }
         // 마디 번호: 누르면 마디 선택
         const num = svgEl(svg, 'g', { class: 'mnum', 'data-mi': mi });
         svgEl(num, 'rect', { x: x + 1, y: treble.getYForLine(0) - 30, width: 26, height: 16, rx: 4 });
@@ -370,5 +381,5 @@
     return { systems, elements };
   }
 
-  root.ScoreRender = { render, interpolate, svgEl };
+  root.ScoreRender = { render, svgEl, keyName };
 })(this);

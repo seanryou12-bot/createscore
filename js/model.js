@@ -14,7 +14,7 @@
   const DYNAMICS = { pp: 0.22, p: 0.34, mp: 0.47, mf: 0.62, f: 0.8, ff: 1.0 };
   const ARTS = ['accent', 'staccato', 'tenuto', 'marcato', 'fermata'];
   // 음높이 p = 옥타브*7 + 계이름(C=0)
-  const RANGE = { rh: [21, 52], lh: [7, 38] };
+  const RANGE = { rh: [14, 56], lh: [0, 45] };
 
   const eventTicks = (e) => DUR_TICKS[e.dur] * (e.dot ? 1.5 : 1);
   const usedTicks = (events) => events.reduce((s, e) => s + eventTicks(e), 0);
@@ -22,7 +22,9 @@
     const [n, d] = timeSig.split('/').map(Number);
     return (n * 64) / d;
   }
-  const emptyMeasure = () => ({ rh: [], lh: [], chords: [] });
+  // shift: 원래보다 몇 반음 옮겼는지, key: 곡의 조표와 다를 때만 지정. prev의 조를 이어받는다
+  const emptyMeasure = (prev) => ({ rh: [], lh: [], chords: [], shift: prev?.shift || 0, key: prev?.key || null });
+  const keyOf = (score, mi) => score.measures[mi]?.key || score.key;
 
   // 코드 종류 -> 근음에서의 반음 간격
   const QUALITIES = {
@@ -88,7 +90,7 @@
     return {
       id: newId(),
       title: '제목 없는 곡', composer: '', tempo: 100, timeSig: '4/4', key: 'C',
-      measures: Array.from({ length: 8 }, emptyMeasure),
+      measures: Array.from({ length: 8 }, () => emptyMeasure()),
     };
   }
 
@@ -109,6 +111,7 @@
     for (const staff of STAFFS) {
       let prev = null;
       for (const measure of score.measures) {
+        const key = measure.key || score.key;
         const carried = {};
         for (const ev of measure[staff]) {
           if (ev.rest) { prev = null; continue; }
@@ -118,7 +121,7 @@
             if (acc !== null && acc !== undefined) alter = acc;
             else if (tied) alter = tied.alter;
             else if (p in carried) alter = carried[p];
-            else alter = keyAlter(score.key, p % 7);
+            else alter = keyAlter(key, p % 7);
             carried[p] = alter;
             return { p, acc: acc ?? null, alter, tiedFrom: !!tied && tied.alter === alter };
           });
@@ -237,6 +240,118 @@
     return { notes, marks: marksOut, length: Math.max(0, acc - t0) };
   }
 
+  // ───── 조옮김 ─────
+  const mod = (n, d) => ((n % d) + d) % d;
+  const tonicStep = (key) => STEPS.indexOf(key[0].toLowerCase());
+  const tonicPc = (key) => mod(KEYS[key] * 7, 12);
+
+  /** key를 n반음 옮긴 조. 조표가 가장 적은 이름을 고른다 */
+  function transposeKey(key, n) {
+    if (mod(n, 12) === 0) return key;
+    const pc = mod(tonicPc(key) + n, 12);
+    return Object.keys(KEYS)
+      .filter((k) => tonicPc(k) === pc)
+      .sort((a, b) => Math.abs(KEYS[a]) - Math.abs(KEYS[b]) || (KEYS[b] - KEYS[a]) * Math.sign(n))[0];
+  }
+
+  /** n반음 옮길 때 계이름이 몇 칸 움직이는지 */
+  function stepsFor(key, newKey, n) {
+    const d = mod(tonicStep(newKey) - tonicStep(key), 7);
+    return d + 7 * Math.round(((n * 7) / 12 - d) / 7);
+  }
+
+  /** 겹올림·겹내림은 이웃 계이름으로 바꿔 적는다 */
+  function move(p, alter, steps, n) {
+    const midi = midiOf(p, alter) + n;
+    let q = p + steps;
+    while (midi - midiOf(q, 0) > 1) q++;
+    while (midi - midiOf(q, 0) < -1) q--;
+    return { p: q, alter: midi - midiOf(q, 0) };
+  }
+
+  function transposeChordName(name, steps, n) {
+    const part = (text) => {
+      const [, letter, sign, rest] = /^([A-G])([#b]?)(.*)$/.exec(text);
+      let { p, alter } = move(28 + STEPS.indexOf(letter.toLowerCase()), ACCIDENTAL[sign], steps, n);
+      // E#, B#, Cb, Fb는 읽기 쉬운 제자리음으로
+      if (alter === 1 && [2, 6].includes(mod(p, 7))) { p++; alter = 0; }
+      if (alter === -1 && [0, 3].includes(mod(p, 7))) { p--; alter = 0; }
+      return STEPS[mod(p, 7)].toUpperCase() + (alter === 1 ? '#' : alter === -1 ? 'b' : '') + rest;
+    };
+    return name.split('/').map(part).join('/');
+  }
+
+  /**
+   * list의 마디들을 옮긴 새 악보를 돌려준다. amount(mi)는 그 마디를 옮길 반음 수.
+   * 음역을 벗어나면 예외를 던진다.
+   */
+  function transpose(score, list, amount) {
+    const out = JSON.parse(JSON.stringify(score));
+    const picked = new Set(list.filter((mi) => amount(mi) !== 0));
+    if (!picked.size) return out;
+    const segments = chordSegments(score);
+    const pitches = resolvePitches(score);
+    const moved = (mi) => (picked.has(mi) ? amount(mi) : 0);
+
+    for (let mi = 0; mi < out.measures.length; mi++) {
+      // 옮기는 양이 달라지는 경계: 이어지던 코드는 적어 두고, 붙임줄은 끊는다
+      if (mi > 0 && moved(mi) !== moved(mi - 1)) {
+        const first = segments[mi][0];
+        if (first && first.k === -1) out.measures[mi].chords.unshift({ t: 0, name: first.name });
+        for (const staff of STAFFS) {
+          const tail = out.measures[mi - 1][staff].at(-1);
+          if (tail) tail.tie = false;
+        }
+      }
+    }
+
+    const everything = picked.size === out.measures.length;
+    for (const mi of picked) {
+      const n = amount(mi);
+      const measure = out.measures[mi];
+      const key = keyOf(score, mi);
+      const newKey = transposeKey(key, n);
+      const steps = stepsFor(key, newKey, n);
+      for (const staff of STAFFS) {
+        const carried = {};
+        measure[staff].forEach((ev, i) => {
+          if (ev.rest) return;
+          const [lo, hi] = RANGE[staff];
+          const before = i > 0 ? measure[staff][i - 1] : out.measures[mi - 1]?.[staff].at(-1);
+          ev.pitches = pitches.get(score.measures[mi][staff][i]).map((note) => {
+            const to = move(note.p, note.alter, steps, n);
+            if (to.p < lo || to.p > hi) throw new Error(`${mi + 1}마디의 음이 음역을 벗어납니다.`);
+            const tied = before?.tie && before.pitches.some((x) => x.p === to.p);
+            const expected = tied ? to.alter : carried[to.p] ?? keyAlter(newKey, mod(to.p, 7));
+            carried[to.p] = to.alter;
+            return { p: to.p, acc: note.acc === null && to.alter === expected ? null : to.alter };
+          });
+        });
+      }
+      measure.chords = measure.chords.map((x) => ({ t: x.t, name: transposeChordName(x.name, steps, n) }));
+      measure.shift += n;
+      measure.key = newKey;
+    }
+    if (everything) out.key = out.measures[0].key;
+    for (const measure of out.measures) if (measure.key === out.key) measure.key = null;
+    return out;
+  }
+
+  /** 떨어져 있는 마디들을 순서대로 이어서 재생하는 일정 */
+  function buildSelection(score, list) {
+    const sorted = [...list].sort((a, b) => a - b);
+    const plan = { notes: [], marks: [], length: 0 };
+    for (let i = 0; i < sorted.length; i++) {
+      const from = sorted[i];
+      while (sorted[i + 1] === sorted[i] + 1) i++;
+      const part = buildPlayback(score, from, sorted[i]);
+      for (const x of part.notes) plan.notes.push({ ...x, start: x.start + plan.length });
+      for (const x of part.marks) plan.marks.push({ ...x, start: x.start + plan.length, end: x.end + plan.length });
+      plan.length += part.length;
+    }
+    return plan;
+  }
+
   /** 저장 파일을 검사해서 안전한 악보 객체로 만든다. 형식이 틀리면 예외. */
   function sanitize(data) {
     if (!data || !Array.isArray(data.measures)) throw new Error('악보 파일 형식이 아닙니다.');
@@ -250,6 +365,8 @@
     const cap = capacity(score.timeSig);
     score.measures = data.measures.map((m) => {
       const out = emptyMeasure();
+      if (Number.isInteger(m?.shift) && Math.abs(m.shift) <= 48) out.shift = m.shift;
+      if (Object.prototype.hasOwnProperty.call(KEYS, m?.key)) out.key = m.key;
       for (const staff of STAFFS) {
         let used = 0;
         for (const e of Array.isArray(m?.[staff]) ? m[staff] : []) {
@@ -287,7 +404,7 @@
   const api = {
     DUR_TICKS, STAFFS, STEPS, KEYS, TIME_SIGS, DYNAMICS, ARTS, RANGE,
     eventTicks, usedTicks, capacity, emptyMeasure, newScore, keyAlter,
-    resolvePitches, midiOf, parseChord, chordSegments, buildPlayback, sanitize,
+    keyOf, transposeKey, transpose, buildSelection, resolvePitches, midiOf, parseChord, chordSegments, buildPlayback, sanitize,
   };
   if (typeof module !== 'undefined') module.exports = api;
   else root.Model = api;

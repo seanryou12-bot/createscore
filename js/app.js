@@ -11,8 +11,7 @@
     pen: { dur: 'q', dot: false, acc: null, art: blankArt(), dyn: '', tie: false },
     sel: null,                      // {mi, staff, i}
     cursor: null,                   // 글자 커서처럼 {mi, staff, i}: i번째 음표 앞
-    range: null,                    // 선택한 마디 {from, to}
-    anchor: 0,
+    picked: new Set(),              // 선택한 마디 번호들
     undo: [],
     redo: [],
     view: null,
@@ -147,34 +146,65 @@
   }
 
   // ───── 마디 선택 ─────
-  function markRange() {
-    document.querySelectorAll('.range').forEach((el) => el.remove());
-    if (state.range) {
-      const last = state.score.measures.length - 1;
-      state.range.to = Math.min(state.range.to, last);
-      state.range.from = Math.min(state.range.from, state.range.to);
-      for (const sys of state.view.systems) {
-        for (const m of sys.measures) {
-          if (m.mi < state.range.from || m.mi > state.range.to) continue;
-          const rect = window.ScoreRender.svgEl(sys.svg, 'rect', { class: 'range', x: m.x0, y: m.top, width: m.x1 - m.x0, height: m.bottom - m.top });
-          sys.svg.prepend(rect);
-        }
-      }
+  const pickedList = () => [...state.picked].sort((x, y) => x - y);
+  const allMeasures = () => state.score.measures.map((_, mi) => mi);
+
+  function describe(list) {
+    const parts = [];
+    for (let i = 0; i < list.length; i++) {
+      const from = list[i];
+      while (list[i + 1] === list[i] + 1) i++;
+      parts.push(list[i] === from ? `${from + 1}` : `${from + 1}~${list[i] + 1}`);
     }
-    $('#play-range').disabled = !state.range && !window.Player.playing;
-    $('#range-info').textContent = !state.range ? '' : state.range.from === state.range.to
-      ? `${state.range.from + 1}마디 선택` : `${state.range.from + 1}~${state.range.to + 1}마디 선택`;
+    return parts.join(', ') + '마디';
   }
 
-  /** extend: 처음 누른 마디부터 여기까지 */
-  function selectMeasure(mi, extend) {
-    const r = state.range;
-    if (extend && r) state.range = { from: Math.min(state.anchor, mi), to: Math.max(state.anchor, mi) };
-    else {
-      state.anchor = mi;
-      state.range = r && r.from === mi && r.to === mi ? null : { from: mi, to: mi };
+  function markPicked() {
+    document.querySelectorAll('.range').forEach((el) => el.remove());
+    for (const mi of state.picked) if (mi >= state.score.measures.length) state.picked.delete(mi);
+    for (const sys of state.view.systems) {
+      for (const m of sys.measures) {
+        if (!state.picked.has(m.mi)) continue;
+        sys.svg.prepend(window.ScoreRender.svgEl(sys.svg, 'rect', { class: 'range', x: m.x0, y: m.top, width: m.x1 - m.x0, height: m.bottom - m.top }));
+      }
     }
-    markRange();
+    $('#play-range').disabled = !state.picked.size && !window.Player.playing;
+    $('#range-info').textContent = state.picked.size ? `${describe(pickedList())} 선택` : '';
+    syncTranspose();
+  }
+
+  function toggleMeasure(mi) {
+    if (!state.picked.delete(mi)) state.picked.add(mi);
+    markPicked();
+  }
+
+  function clearPicked() {
+    state.picked.clear();
+    markPicked();
+  }
+
+  // ───── 조옮김 (선택한 마디, 없으면 전체) ─────
+  function syncTranspose() {
+    const list = state.picked.size ? pickedList() : allMeasures();
+    const same = (get) => (list.every((mi) => get(mi) === get(list[0])) ? get(list[0]) : null);
+    const shift = same((mi) => state.score.measures[mi].shift);
+    const key = same((mi) => M.keyOf(state.score, mi));
+    const amount = shift === null ? '여러 값' : `${shift > 0 ? '+' : ''}${shift}키`;
+    $('#transpose-info').textContent = `${state.picked.size ? describe(list) : '전체'}: ${amount} · ${key === null ? '여러 조' : window.ScoreRender.keyName(key)}`;
+    $('#transpose-reset').disabled = list.every((mi) => !state.score.measures[mi].shift);
+  }
+
+  function transpose(amount) {
+    const list = state.picked.size ? pickedList() : allMeasures();
+    change(() => {
+      try {
+        state.score = M.transpose(state.score, list, amount);
+      } catch (e) {
+        toast(e.message);
+        return false;
+      }
+      state.sel = null;
+    });
   }
 
   // ───── 코드 ─────
@@ -189,13 +219,14 @@
   function openChord(e, at, sys) {
     const measure = at.m;
     const cap = M.capacity(state.score.timeSig);
-    const snap = Number(state.score.timeSig.split('/')[1]) >= 8 ? 8 : 16; // 한 박 단위
     const label = e.target.closest('.chord');
     let t;
     if (label) t = Number(label.dataset.tick);
     else {
-      const raw = window.ScoreRender.interpolate(measure.points, 1, 0, at.x + 8);
-      t = Math.min(cap - snap, Math.max(0, Math.floor(raw / snap) * snap));
+      // 칸 안에 이미 코드가 있으면 그 코드를 고친다
+      t = Number(e.target.closest('.lane').dataset.t);
+      const inside = state.score.measures[at.mi].chords.find((x) => x.t >= t && x.t < t + cap / 4);
+      if (inside) t = inside.t;
     }
     chordAt = { mi: at.mi, t };
     const old = state.score.measures[at.mi].chords.find((x) => x.t === t);
@@ -204,10 +235,10 @@
     const box = sys.svg.getBoundingClientRect();
     const k = box.width / sys.width;
     pop.hidden = false;
-    const x = box.left - sheet.left + window.ScoreRender.interpolate(measure.points, 0, 1, t) * k - 20;
+    const x = box.left - sheet.left + (measure.laneStart + (measure.laneWidth * t) / cap) * k - 20;
     pop.style.left = `${Math.max(4, Math.min(x, sheet.width - pop.offsetWidth - 4))}px`;
     pop.style.top = `${box.top - sheet.top + (measure.laneY + 14) * k}px`;
-    $('#chord-where').textContent = `${at.mi + 1}마디 ${t / 16 + 1}박`;
+    $('#chord-where').textContent = `${at.mi + 1}마디 ${Math.floor((t * 4) / cap) + 1}번째 칸`;
     $('#chord-input').value = old ? old.name : '';
     $('#chord-delete').disabled = !old;
     $('#chord-input').focus();
@@ -248,7 +279,7 @@
       sys.svg.addEventListener('mouseleave', () => { $('#hint').textContent = ''; });
     });
     markSelection();
-    markRange();
+    markPicked();
     placeCaret();
   }
 
@@ -323,9 +354,8 @@
     const at = locate(e, sys);
     closeChord();
     const number = e.target.closest('.mnum');
-    if (number) { selectMeasure(Number(number.dataset.mi), e.shiftKey); return; }
+    if (number) { toggleMeasure(Number(number.dataset.mi)); return; }
     if (!at) return;
-    if (e.shiftKey) { selectMeasure(at.mi, true); if (!state.range) selectMeasure(at.mi); return; }
     if (e.target.closest('.lane, .chord')) { openChord(e, at, sys); return; }
     const { mi, staff, p, hit } = at;
     const events = state.score.measures[mi][staff];
@@ -340,7 +370,9 @@
       } else if (hit >= 0 && events[hit].pitches.some((n) => n.p === p)) {
         select({ mi, staff, i: hit });
       } else {
+        // 빈 곳: 커서를 옮기고 그 마디를 선택/해제
         setCursor({ mi, staff, i: index });
+        toggleMeasure(mi);
       }
       return;
     }
@@ -402,11 +434,11 @@
         toast('마디에 남은 박자가 부족합니다. 더 짧은 길이를 고르세요.');
         return false;
       }
-      if (!state.score.measures[mi]) state.score.measures.push({ ...M.emptyMeasure(), [staff]: events });
+      if (!state.score.measures[mi]) state.score.measures.push({ ...M.emptyMeasure(state.score.measures.at(-1)), [staff]: events });
       events.splice(index, 0, ev);
       state.cursor = { mi, staff, i: index + 1 };
       // 마지막 마디를 채우면 다음 마디를 자동으로 만든다
-      if (mi === state.score.measures.length - 1 && M.usedTicks(events) === cap) state.score.measures.push(M.emptyMeasure());
+      if (mi === state.score.measures.length - 1 && M.usedTicks(events) === cap) state.score.measures.push(M.emptyMeasure(state.score.measures.at(-1)));
     });
     if (ok) {
       // 셈여림은 한 번만 적용
@@ -555,13 +587,13 @@
     if (state.view) highlight([]);
     $('#play').textContent = '▶ 전체 듣기';
     $('#play-range').textContent = '▶ 선택 마디 듣기';
-    $('#play-range').disabled = !state.range;
+    $('#play-range').disabled = !state.picked.size;
   }
 
-  /** range가 없으면 from 마디부터 끝까지 */
-  function play(button, range, from = 0) {
+  /** list가 없으면 from 마디부터 끝까지 */
+  function play(button, list, from = 0) {
     if (window.Player.playing) { stopPlay(); return; }
-    const plan = range ? M.buildPlayback(state.score, range.from, range.to) : M.buildPlayback(state.score, from);
+    const plan = list ? M.buildSelection(state.score, list) : M.buildPlayback(state.score, from);
     if (!plan.notes.length) { toast('재생할 음표나 코드가 없습니다.'); return; }
     $(button).textContent = '■ 정지';
     $(button).disabled = false;
@@ -569,14 +601,13 @@
   }
 
   const playAll = () => play('#play', null);
-  const playRange = () => play('#play-range', state.range);
+  const playRange = () => play('#play-range', pickedList());
   /** 스페이스: 선택한 마디 → 선택한 음표의 마디부터 → 전체 */
   function playKey() {
-    if (state.range) playRange();
+    if (state.picked.size) playRange();
     else play('#play', null, state.sel ? state.sel.mi : 0);
   }
 
-  // ───── 파일 ─────
   function download(blob, name) {
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
@@ -588,7 +619,7 @@
 
   function replaceScore(score) {
     state.sel = null;
-    state.range = null;
+    state.picked.clear();
     window.Versions.add(state.score, 'before'); // 바꾸기 전 악보를 남겨 둔다
     change(() => {
       state.score = score;
@@ -805,8 +836,9 @@
 
   $('#add-measure').addEventListener('click', () => change(() => {
     const at = state.sel ? state.sel.mi + 1 : state.score.measures.length;
-    state.score.measures.splice(at, 0, M.emptyMeasure());
+    state.score.measures.splice(at, 0, M.emptyMeasure(state.score.measures[at - 1]));
     state.sel = null;
+    state.picked.clear();
   }));
   $('#remove-measure').addEventListener('click', () => change(() => {
     if (state.score.measures.length === 1) return false;
@@ -814,11 +846,16 @@
     const at = state.sel ? state.sel.mi : state.score.measures.length - 1;
     state.score.measures.splice(at, 1);
     state.sel = null;
+    state.picked.clear();
   }));
 
   $('#undo').addEventListener('click', () => history(state.undo, state.redo));
   $('#redo').addEventListener('click', () => history(state.redo, state.undo));
   $('#play').addEventListener('click', playAll);
+  $('#transpose-down').addEventListener('click', () => transpose(() => -1));
+  $('#transpose-up').addEventListener('click', () => transpose(() => 1));
+  $('#transpose-reset').addEventListener('click', () => transpose((mi) => -state.score.measures[mi].shift));
+  $('#clear-picked').addEventListener('click', clearPicked);
   $('#play-range').addEventListener('click', playRange);
   $('#chord-pop').addEventListener('submit', (e) => { e.preventDefault(); setChord($('#chord-input').value); });
   $('#chord-delete').addEventListener('click', () => setChord(''));
@@ -875,7 +912,7 @@
     else if (k === 'escape') {
       closeChord();
       if (state.sel) select(null);
-      else if (state.range) { state.range = null; markRange(); }
+      else if (state.picked.size) clearPicked();
       else if (state.adding) toggleAdding(state.adding);
     }
     else if (k === 'delete' || k === 'backspace') {

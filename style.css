@@ -36,10 +36,10 @@ kbd { font: 10px Consolas, monospace; font-weight: normal; border: 1px solid cur
 .placeholder { opacity: .25; }
 .ghost { opacity: .28; pointer-events: none; }
 #sheet { position: relative; }
-.lane-line { stroke: #9aa6d0; stroke-width: 1; stroke-dasharray: 3 4; pointer-events: none; }
-.lane, .chord, .range, .mnum rect, .mnum text { stroke: none; }
-.lane { fill: transparent; cursor: pointer; }
+.chord, .range, .transpose, .mnum rect, .mnum text { stroke: none; }
+.lane { fill: transparent; stroke: #b9c2e0; stroke-width: 1; cursor: pointer; }
 .lane:hover { fill: rgba(52, 81, 178, .1); }
+.transpose { font: bold 11px "Malgun Gothic", sans-serif; fill: #000; pointer-events: none; }
 .chord { font: bold 15px Arial, sans-serif; fill: #000; cursor: pointer; }
 .chord.playing { fill: #e0561f; }
 .mnum { cursor: pointer; }
@@ -76,6 +76,6 @@ dialog::backdrop { background: rgba(0,0,0,.3); }
   #sheet { width: 100%; margin: 0; padding: 0; box-shadow: none; }
   .system { break-inside: avoid; }
   .placeholder { opacity: 1; }
-  .caret, .lane, .lane-line, .range, .count, .ghost { display: none; }
+  .caret, .lane, .range, .count, .ghost { display: none; }
   .note.selected *, .note.playing * { fill: #000; stroke: #000; }
 }

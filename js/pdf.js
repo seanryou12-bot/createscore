@@ -12,12 +12,13 @@
   /** 화면용 SVG를 인쇄용 이미지로 바꾼다 */
   function toImage(system, width, height) {
     const svg = system.svg.cloneNode(true);
-    svg.querySelectorAll('.lane, .lane-line, .range, .caret, .count, .ghost').forEach((el) => el.remove());
+    svg.querySelectorAll('.lane, .range, .caret, .count, .ghost').forEach((el) => el.remove());
     const set = (selector, attrs) => svg.querySelectorAll(selector).forEach((el) => {
       for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
     });
     // 스타일시트가 적용되지 않으므로 직접 지정
     set('.chord', { 'font-family': 'Arial, sans-serif', 'font-size': 15, 'font-weight': 'bold', fill: '#000', stroke: 'none' });
+    set('.transpose', { 'font-family': FONT, 'font-size': 11, 'font-weight': 'bold', fill: '#000', stroke: 'none' });
     set('.mnum rect', { fill: 'none', stroke: 'none' });
     set('.mnum text', { 'font-family': 'Arial, sans-serif', 'font-size': 11, 'text-anchor': 'middle', fill: '#333', stroke: 'none' });
     svg.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
