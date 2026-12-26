@@ -89,6 +89,7 @@
   function newScore() {
     return {
       id: newId(),
+      instrument: 'piano',
       title: '제목 없는 곡', composer: '', tempo: 100, timeSig: '4/4', key: 'C',
       measures: Array.from({ length: 8 }, () => emptyMeasure()),
     };
@@ -357,6 +358,7 @@
     if (!data || !Array.isArray(data.measures)) throw new Error('악보 파일 형식이 아닙니다.');
     const score = newScore();
     if (typeof data.id === 'string' && data.id) score.id = data.id;
+    if (typeof data.instrument === 'string' && /^[a-z]{1,20}$/.test(data.instrument)) score.instrument = data.instrument;
     score.title = String(data.title ?? '');
     score.composer = String(data.composer ?? '');
     score.tempo = Math.min(300, Math.max(20, Number(data.tempo) || 100));

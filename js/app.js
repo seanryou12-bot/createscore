@@ -173,8 +173,22 @@
     syncTranspose();
   }
 
-  function toggleMeasure(mi) {
-    if (!state.picked.delete(mi)) state.picked.add(mi);
+  /**
+   * 그냥 클릭: 그 마디만 (이미 그것만 선택돼 있으면 해제)
+   * Shift: 하나씩 더하거나 빼기
+   * Ctrl: 앞쪽에서 가장 가까운 선택 마디부터 여기까지 모두 더하기
+   */
+  function selectMeasure(mi, e) {
+    if (e.ctrlKey || e.metaKey) {
+      const before = pickedList().filter((x) => x < mi).pop();
+      for (let k = before ?? mi; k <= mi; k++) state.picked.add(k);
+    } else if (e.shiftKey) {
+      if (!state.picked.delete(mi)) state.picked.add(mi);
+    } else {
+      const only = state.picked.size === 1 && state.picked.has(mi);
+      state.picked.clear();
+      if (!only) state.picked.add(mi);
+    }
     markPicked();
   }
 
@@ -214,19 +228,24 @@
     // 숨긴 입력칸에 포커스가 남으면 다음 키 입력이 무시된다
     if ($('#chord-pop').contains(document.activeElement)) document.activeElement.blur();
     $('#chord-pop').hidden = true;
+    document.querySelector('.chord.chosen')?.classList.remove('chosen');
   }
 
   function openChord(e, at, sys) {
     const measure = at.m;
     const cap = M.capacity(state.score.timeSig);
-    const label = e.target.closest('.chord');
+    let label = e.target.closest('.chord');
     let t;
     if (label) t = Number(label.dataset.tick);
     else {
       // 칸 안에 이미 코드가 있으면 그 코드를 고친다
       t = Number(e.target.closest('.lane').dataset.t);
       const inside = state.score.measures[at.mi].chords.find((x) => x.t >= t && x.t < t + cap / 4);
-      if (inside) t = inside.t;
+      if (inside) {
+        t = inside.t;
+        const n = state.score.measures[at.mi].chords.indexOf(inside);
+        label = state.view.elements.get(`chord:${at.mi}:${n}`);
+      }
     }
     chordAt = { mi: at.mi, t };
     const old = state.score.measures[at.mi].chords.find((x) => x.t === t);
@@ -239,10 +258,12 @@
     pop.style.left = `${Math.max(4, Math.min(x, sheet.width - pop.offsetWidth - 4))}px`;
     pop.style.top = `${box.top - sheet.top + (measure.laneY + 14) * k}px`;
     $('#chord-where').textContent = `${at.mi + 1}마디 ${Math.floor((t * 4) / cap) + 1}번째 칸`;
-    $('#chord-input').value = old ? old.name : '';
+    $('#chord-input').defaultValue = old ? old.name : '';
+    $('#chord-input').value = $('#chord-input').defaultValue;
     $('#chord-delete').disabled = !old;
     $('#chord-input').focus();
     $('#chord-input').select();
+    label?.classList.add('chosen');
   }
 
   /** name이 비어 있으면 삭제 */
@@ -263,7 +284,7 @@
       if (chord) measure.chords.push({ t, name: chord.name });
       measure.chords.sort((x, y) => x.t - y.t);
     });
-    if (chord) window.Player.preview(chord.midis);
+    if (chord) window.Player.preview(chord.midis, state.score.instrument);
   }
 
   // ───── 화면 ─────
@@ -293,7 +314,7 @@
 
   function syncControls() {
     const s = state.score;
-    for (const [id, v] of [['title', s.title], ['composer', s.composer], ['tempo', s.tempo], ['timesig', s.timeSig], ['key', s.key]]) {
+    for (const [id, v] of [['title', s.title], ['composer', s.composer], ['tempo', s.tempo], ['timesig', s.timeSig], ['key', s.key], ['instrument', s.instrument]]) {
       const el = $('#' + id);
       if (document.activeElement !== el) el.value = v;
     }
@@ -354,8 +375,10 @@
     const at = locate(e, sys);
     closeChord();
     const number = e.target.closest('.mnum');
-    if (number) { toggleMeasure(Number(number.dataset.mi)); return; }
+    if (number) { selectMeasure(Number(number.dataset.mi), e); return; }
     if (!at) return;
+    // Shift·Ctrl을 누른 클릭은 어디를 눌러도 마디 선택
+    if (e.shiftKey || e.ctrlKey || e.metaKey) { selectMeasure(at.mi, e); return; }
     if (e.target.closest('.lane, .chord')) { openChord(e, at, sys); return; }
     const { mi, staff, p, hit } = at;
     const events = state.score.measures[mi][staff];
@@ -372,7 +395,7 @@
       } else {
         // 빈 곳: 커서를 옮기고 그 마디를 선택/해제
         setCursor({ mi, staff, i: index });
-        toggleMeasure(mi);
+        selectMeasure(mi, e);
       }
       return;
     }
@@ -415,7 +438,7 @@
   function hear(ev) {
     if (ev.rest) return;
     const list = M.resolvePitches(state.score).get(ev);
-    if (list) window.Player.preview(list.map((n) => M.midiOf(n.p, n.alter)));
+    if (list) window.Player.preview(list.map((n) => M.midiOf(n.p, n.alter)), state.score.instrument);
   }
 
   function insert(mi, staff, index, p, rest = false, length = state.pen) {
@@ -597,7 +620,7 @@
     if (!plan.notes.length) { toast('재생할 음표나 코드가 없습니다.'); return; }
     $(button).textContent = '■ 정지';
     $(button).disabled = false;
-    window.Player.start(plan, { onFrame: highlight, onEnd: stopPlay });
+    window.Player.start(plan, state.score.instrument, { onFrame: highlight, onEnd: stopPlay });
   }
 
   const playAll = () => play('#play', null);
@@ -819,6 +842,12 @@
   }
 
   // ───── 이벤트 연결 ─────
+  for (const i of window.Player.INSTRUMENTS) $('#instrument').add(new Option(i.name, i.id));
+  $('#instrument').addEventListener('change', (e) => {
+    change(() => { state.score.instrument = e.target.value; });
+    e.target.blur();
+    window.Player.preview([60, 64, 67], state.score.instrument);
+  });
   for (const t of M.TIME_SIGS) $('#timesig').add(new Option(t, t));
   const keyLabel = (n) => (n === 0 ? '조표 없음' : n > 0 ? `♯ ${n}개` : `♭ ${-n}개`);
   Object.entries(M.KEYS).sort((a, b) => a[1] - b[1]).forEach(([k, n]) => {
@@ -924,7 +953,16 @@
   $('#play-range').addEventListener('click', playRange);
   $('#chord-pop').addEventListener('submit', (e) => { e.preventDefault(); setChord($('#chord-input').value); });
   $('#chord-delete').addEventListener('click', () => setChord(''));
-  $('#chord-pop').addEventListener('keydown', (e) => { if (e.key === 'Escape') closeChord(); });
+  $('#chord-pop').addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { closeChord(); return; }
+    // 코드를 고르자마자(글자가 통째로 선택된 상태) Backspace/Delete를 누르면 코드를 지운다
+    const input = $('#chord-input');
+    const untouched = input.value && input.value === input.defaultValue && input.selectionStart === 0 && input.selectionEnd === input.value.length;
+    if ((e.key === 'Backspace' || e.key === 'Delete') && untouched) {
+      e.preventDefault();
+      setChord('');
+    }
+  });
   $('#new').addEventListener('click', () => {
     if (confirm('새 악보를 만들까요? (되돌리기로 복구할 수 있습니다)')) replaceScore(M.newScore());
   });

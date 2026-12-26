@@ -42,6 +42,7 @@ kbd { font: 10px Consolas, monospace; font-weight: normal; border: 1px solid cur
 .transpose { font: bold 11px "Malgun Gothic", sans-serif; fill: #000; pointer-events: none; }
 .chord { font: bold 15px Arial, sans-serif; fill: #000; cursor: pointer; }
 .chord.playing { fill: #e0561f; }
+.chord.chosen { fill: #1d5cff; }
 .mnum { cursor: pointer; }
 .mnum rect { fill: transparent; }
 .mnum:hover rect { fill: #dde4ff; }
