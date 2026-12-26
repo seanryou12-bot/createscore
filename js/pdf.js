@@ -172,7 +172,7 @@
   const fileName = (title) => {
     let name = title.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '').trim().replace(/[. ]+$/, '') || '악보';
     if (/^(con|prn|aux|nul|com\d|lpt\d)$/i.test(name)) name += '_';
-    return name + '.pdf';
+    return name;
   };
 
   async function exists(dir, name) {
@@ -182,19 +182,30 @@
     }
   }
 
-  /** 같은 이름이 있으면 덮어쓸지 묻고, 아니라면 번호를 붙인다. 저장한 파일 이름을 돌려준다 */
-  async function write(dir, name, blob) {
-    if ((await exists(dir, name)) && !confirm(`"${name}" 파일이 이미 있습니다. 덮어쓸까요?\n(취소하면 번호를 붙여 새로 저장합니다)`)) {
-      const base = name.slice(0, -4);
-      let n = 2;
-      while (await exists(dir, `${base} (${n}).pdf`)) n++;
-      name = `${base} (${n}).pdf`;
-    }
+  async function put(dir, name, blob) {
     const stream = await (await dir.getFileHandle(name, { create: true })).createWritable();
     await stream.write(blob);
     await stream.close();
+  }
+
+  /**
+   * base+ext로 저장한다. isMine(name)이 참인 파일(같은 곡)은 조용히 업데이트하고,
+   * 다른 곡의 파일과 이름이 겹치면 덮어쓸지 묻는다. 저장한 파일 이름을 돌려준다.
+   */
+  async function write(dir, base, ext, blob, isMine) {
+    const nameAt = (n) => (n === 1 ? base + ext : `${base} (${n})${ext}`);
+    let name = null;
+    let free = 1;
+    for (; await exists(dir, nameAt(free)); free++) {
+      if (await isMine(nameAt(free))) { name = nameAt(free); break; }
+    }
+    if (!name) {
+      name = nameAt(free);
+      if (free > 1 && confirm(`"${base + ext}" 파일은 다른 곡이 쓰고 있습니다. 덮어쓸까요?\n(취소하면 번호를 붙여 새로 저장합니다)`)) name = base + ext;
+    }
+    await put(dir, name, blob);
     return name;
   }
 
-  root.ScorePdf = { build, canPickFolder, getFolder, forgetFolder, fileName, write };
+  root.ScorePdf = { build, canPickFolder, getFolder, forgetFolder, fileName, write, put };
 })(this);

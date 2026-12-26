@@ -65,6 +65,7 @@
 
   function refresh() {
     save();
+    if (Date.now() - window.Versions.lastTime() > 2 * 60 * 1000) window.Versions.add(state.score, 'auto');
     draw();
     syncControls();
   }
@@ -576,24 +577,19 @@
   }
 
   // ───── 파일 ─────
-  const fileName = (ext) => (state.score.title.replace(/[\\/:*?"<>|]/g, '').trim() || '악보') + ext;
-
   function download(blob, name) {
     const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = name;
-    a.click();
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = name;
+    link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
-  }
-
-  function exportJson() {
-    download(new Blob([JSON.stringify(state.score, null, 1)], { type: 'application/json' }), fileName('.score.json'));
   }
 
   function replaceScore(score) {
     state.sel = null;
     state.range = null;
+    window.Versions.add(state.score, 'before'); // 바꾸기 전 악보를 남겨 둔다
     change(() => {
       state.score = score;
       state.cursor = endCursor();
@@ -609,35 +605,121 @@
     }
   }
 
-  let savingPdf = false;
-  async function savePdf() {
-    if (savingPdf) return;
-    savingPdf = true;
-    stopPlay();
+  let saving = false;
+  /** scores 폴더에 저장하는 공통 처리. task(dir)에서 dir이 null이면 다운로드로 대신한다 */
+  async function withFolder(label, task) {
+    if (saving) return;
+    saving = true;
     const P = window.ScorePdf;
-    const name = P.fileName(state.score.title);
     try {
       let dir = null;
       if (P.canPickFolder()) {
         dir = await P.getFolder(() => toast('처음 한 번만: createscore 안의 scores 폴더를 선택하세요.'));
-        if (!dir) { toast('PDF 저장을 취소했습니다.'); return; }
+        if (!dir) { toast(`${label}을 취소했습니다.`); return; }
       }
-      const blob = await P.build(state.score, state.view.systems);
-      if (dir) {
-        const saved = await P.write(dir, name, blob);
-        toast(`${dir.name} 폴더에 저장했습니다: ${saved}`);
-      } else {
-        // 폴더 저장을 지원하지 않는 브라우저는 다운로드로 대신한다
-        download(blob, name);
-        toast('이 브라우저는 폴더 저장을 지원하지 않아 다운로드했습니다.');
-      }
+      await task(dir);
     } catch (e) {
       console.error(e);
       if (e.name === 'NotFoundError') await P.forgetFolder();
-      toast(e.name === 'NotFoundError' ? '저장 폴더를 찾을 수 없습니다. 다시 눌러 선택하세요.' : 'PDF 저장에 실패했습니다: ' + e.message);
+      toast(e.name === 'NotFoundError' ? '저장 폴더를 찾을 수 없습니다. 다시 눌러 선택하세요.' : `${label}에 실패했습니다: ${e.message}`);
     } finally {
-      savingPdf = false;
+      saving = false;
     }
+  }
+
+  const stamp = (date) => {
+    const two = (n) => String(n).padStart(2, '0');
+    return `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())} ${two(date.getHours())}-${two(date.getMinutes())}-${two(date.getSeconds())}`;
+  };
+
+  async function readText(dir, name) {
+    return (await (await dir.getFileHandle(name)).getFile()).text();
+  }
+
+  /** 저장: 같은 곡의 파일을 업데이트하고, 내용이 바뀌었으면 history 폴더에도 한 부 남긴다 */
+  function saveFile() {
+    window.Versions.add(state.score, 'save');
+    const P = window.ScorePdf;
+    const score = JSON.parse(JSON.stringify(state.score));
+    const base = P.fileName(score.title);
+    const text = JSON.stringify(score, null, 1);
+    const blob = new Blob([text], { type: 'application/json' });
+    return withFolder('저장', async (dir) => {
+      if (!dir) {
+        download(blob, base + '.score.json');
+        toast('이 브라우저는 폴더 저장을 지원하지 않아 다운로드했습니다.');
+        return;
+      }
+      let previous = null;
+      const name = await P.write(dir, base, '.score.json', blob, async (candidate) => {
+        const old = await readText(dir, candidate);
+        let mine = false;
+        try { mine = JSON.parse(old).id === score.id; } catch (e) { /* 깨진 파일은 내 것으로 보지 않는다 */ }
+        if (mine) previous = old;
+        return mine;
+      });
+      if (previous !== text) {
+        const historyDir = await dir.getDirectoryHandle('history', { create: true });
+        const songDir = await historyDir.getDirectoryHandle(base, { create: true });
+        await P.put(songDir, `${stamp(new Date())}.score.json`, blob);
+      }
+      toast(`${previous === null ? '저장' : '업데이트'}했습니다: ${dir.name}/${name}`);
+    });
+  }
+
+  const PDF_OWNERS = 'createscore.pdfOwners';
+  const pdfOwners = () => {
+    try { return JSON.parse(localStorage.getItem(PDF_OWNERS)) || {}; } catch (e) { return {}; }
+  };
+
+  function savePdf() {
+    stopPlay();
+    const P = window.ScorePdf;
+    const base = P.fileName(state.score.title);
+    const id = state.score.id;
+    return withFolder('PDF 저장', async (dir) => {
+      const blob = await P.build(state.score, state.view.systems);
+      if (!dir) {
+        download(blob, base + '.pdf');
+        toast('이 브라우저는 폴더 저장을 지원하지 않아 다운로드했습니다.');
+        return;
+      }
+      const owners = pdfOwners();
+      const name = await P.write(dir, base, '.pdf', blob, async (candidate) => owners[candidate] === id);
+      try { localStorage.setItem(PDF_OWNERS, JSON.stringify({ ...owners, [name]: id })); } catch (e) { /* 다음에 다시 묻는다 */ }
+      toast(`${dir.name} 폴더에 PDF를 저장했습니다: ${name}`);
+    });
+  }
+
+  // ───── 버전 기록 ─────
+  const REASONS = { save: '저장', auto: '자동', before: '바꾸기 전' };
+
+  function showHistory() {
+    window.Versions.add(state.score, 'auto');
+    const box = $('#history-list');
+    box.textContent = '';
+    const all = window.Versions.list().reverse();
+    if (!all.length) box.textContent = '아직 기록이 없습니다. 음표를 입력하거나 저장하면 쌓입니다.';
+    for (const version of all) {
+      let score;
+      try { score = M.sanitize(JSON.parse(version.data)); } catch (e) { continue; }
+      const notes = score.measures.reduce((n, m) => n + m.rh.length + m.lh.length, 0);
+      const chords = score.measures.reduce((n, m) => n + m.chords.length, 0);
+      const row = document.createElement('div');
+      row.className = 'version';
+      const info = document.createElement('span');
+      info.textContent = `${new Date(version.time).toLocaleString('ko-KR')} · ${REASONS[version.reason] || ''} · ${score.title} · ${score.measures.length}마디, 음표 ${notes}개, 코드 ${chords}개`;
+      const button = document.createElement('button');
+      button.textContent = '복구';
+      button.addEventListener('click', () => {
+        $('#history').close();
+        replaceScore(score);
+        toast('복구했습니다. 되돌리기로 취소할 수 있습니다.');
+      });
+      row.append(info, button);
+      box.appendChild(row);
+    }
+    $('#history').showModal();
   }
 
   // ───── 이벤트 연결 ─────
@@ -728,6 +810,7 @@
   }));
   $('#remove-measure').addEventListener('click', () => change(() => {
     if (state.score.measures.length === 1) return false;
+    window.Versions.add(state.score, 'before');
     const at = state.sel ? state.sel.mi : state.score.measures.length - 1;
     state.score.measures.splice(at, 1);
     state.sel = null;
@@ -746,7 +829,10 @@
   $('#example').addEventListener('click', () => {
     if (confirm('예제 곡을 불러올까요? (되돌리기로 복구할 수 있습니다)')) replaceScore(M.sanitize(window.exampleScore()));
   });
-  $('#export').addEventListener('click', exportJson);
+  $('#export').addEventListener('click', saveFile);
+  $('#versions').addEventListener('click', showHistory);
+  $('#history-close').addEventListener('click', () => $('#history').close());
+  window.addEventListener('pagehide', () => window.Versions.add(state.score, 'auto'));
   $('#import').addEventListener('click', () => $('#file').click());
   $('#file').addEventListener('change', (e) => {
     if (e.target.files[0]) importJson(e.target.files[0]);
@@ -758,7 +844,12 @@
   document.addEventListener('click', (e) => e.target.closest('button')?.blur());
 
   document.addEventListener('keydown', (e) => {
-    if (e.target.closest('input, select, textarea')) return;
+    if ((e.ctrlKey || e.metaKey) && e.code === 'KeyS') {
+      e.preventDefault();
+      if (!$('#history').open) saveFile();
+      return;
+    }
+    if ($('#history').open || e.target.closest('input, select, textarea')) return;
     const k = e.key.toLowerCase();
     const code = e.code; // 한글 입력 상태에서도 동작하도록 물리 키를 사용
     const letter = /^Key[A-Z]$/.test(code) ? code[3].toLowerCase() : k;
@@ -803,6 +894,7 @@
   });
 
   state.cursor = endCursor();
+  window.Versions.add(state.score, 'auto');
   draw();
   syncControls();
 })();

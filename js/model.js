@@ -83,8 +83,10 @@
       return starts.map((x, n) => ({ ...x, end: starts[n + 1]?.t ?? cap }));
     });
   }
+  const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
   function newScore() {
     return {
+      id: newId(),
       title: '제목 없는 곡', composer: '', tempo: 100, timeSig: '4/4', key: 'C',
       measures: Array.from({ length: 8 }, emptyMeasure),
     };
@@ -239,6 +241,7 @@
   function sanitize(data) {
     if (!data || !Array.isArray(data.measures)) throw new Error('악보 파일 형식이 아닙니다.');
     const score = newScore();
+    if (typeof data.id === 'string' && data.id) score.id = data.id;
     score.title = String(data.title ?? '');
     score.composer = String(data.composer ?? '');
     score.tempo = Math.min(300, Math.max(20, Number(data.tempo) || 100));

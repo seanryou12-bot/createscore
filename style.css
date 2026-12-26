@@ -61,6 +61,11 @@ kbd { font: 10px Consolas, monospace; font-weight: normal; border: 1px solid cur
 .note.selected * { fill: #1d5cff; stroke: #1d5cff; }
 .note.playing * { fill: #e0561f; stroke: #e0561f; }
 
+dialog { width: min(720px, calc(100% - 32px)); max-height: 80vh; border: 1px solid #bbb; border-radius: 10px; padding: 14px; }
+dialog::backdrop { background: rgba(0,0,0,.3); }
+.history-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+.version { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 5px 0; border-top: 1px solid #eee; }
+.version button { flex-shrink: 0; }
 #toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: #222; color: #fff; padding: 8px 16px; border-radius: 8px; opacity: 0; pointer-events: none; transition: opacity .2s; }
 #toast.show { opacity: 1; }
 
