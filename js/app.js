@@ -82,6 +82,7 @@
 
   function placeCaret(scroll = false) {
     document.querySelector('.caret')?.remove();
+    state.caretX = null;
     const c = state.cursor;
     c.mi = Math.min(c.mi, state.score.measures.length - 1);
     c.i = Math.min(c.i, eventsAt(c.mi, c.staff).length);
@@ -96,6 +97,7 @@
       const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
       for (const [k, v] of Object.entries({ x1: x, x2: x, y1: top - 8, y2: top + 48 })) line.setAttribute(k, v);
       line.setAttribute('class', 'caret');
+      state.caretX = x;
       sys.svg.appendChild(line);
       if (scroll) sys.svg.parentElement.scrollIntoView({ block: 'nearest' });
     }
@@ -279,7 +281,7 @@
     $('#dyn').value = cur.dyn;
     const c = state.cursor;
     let target = `커서: ${c.mi + 1}마디 ${c.staff === 'rh' ? '오른손' : '왼손'} · Backspace: 앞 음표 삭제`;
-    if (state.adding) target = `${state.adding === 'rest' ? '쉼표' : '음표'} 추가 중 (Esc: 끄기) · ${target}`;
+    if (state.adding) target = `${state.adding === 'rest' ? '쉼표' : '음표'} 추가 중: 커서 자리를 누르면 추가 (Esc: 끄기) · ${target}`;
     if (ev) {
       const used = M.usedTicks(s.measures[state.sel.mi][state.sel.staff]);
       target = `선택한 음표 수정 중 · ${state.sel.mi + 1}마디 ${used / 16} / ${M.capacity(s.timeSig) / 16}박 (Delete/Backspace: 삭제)`;
@@ -342,12 +344,17 @@
       return;
     }
 
-    if (hit >= 0) {
+    // 커서가 이미 있는 자리를 눌러야 추가된다. 다른 자리를 누르면 커서만 옮긴다
+    const cur = state.cursor;
+    const here = !state.sel && cur.mi === mi && cur.staff === staff;
+    const onCaret = here && state.caretX !== null && Math.abs(at.x - state.caretX) <= 5;
+
+    if (hit >= 0 && !onCaret) {
       const ev = events[hit];
       if (!ev.rest && ev.pitches.some((n) => n.p === p)) { select({ mi, staff, i: hit }); return; }
+      if (!here || (cur.i !== hit && cur.i !== hit + 1)) { setCursor({ mi, staff, i: index }); return; }
       if (state.adding === 'rest') { select({ mi, staff, i: hit }); return; }
       // 같은 위치의 다른 음높이 → 화음에 추가 (쉼표였다면 음표로)
-      state.sel = null;
       change(() => {
         state.cursor = { mi, staff, i: hit + 1 };
         ev.rest = false;
@@ -358,7 +365,8 @@
       return;
     }
 
-    insert(mi, staff, index, p, state.adding === 'rest');
+    if (!onCaret && !(here && cur.i === index)) { setCursor({ mi, staff, i: index }); return; }
+    insert(mi, staff, cur.i, p, state.adding === 'rest');
   }
 
   function select(sel) {
