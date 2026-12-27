@@ -197,6 +197,40 @@
     markPicked();
   }
 
+  // ───── 마디 복사 / 붙여넣기 ─────
+  // 다른 곡이나 다른 탭에도 붙여넣을 수 있게 브라우저에 보관한다
+  const CLIP = 'createscore.clipboard';
+  let clipboard = null;
+
+  function copyPicked() {
+    if (!state.picked.size) { toast('복사할 마디를 먼저 선택하세요. (마디의 빈 곳 클릭)'); return; }
+    const list = pickedList();
+    clipboard = M.copyMeasures(state.score, list);
+    try { localStorage.setItem(CLIP, JSON.stringify(clipboard)); } catch (e) { /* 이 화면에서만 붙여넣기 */ }
+    toast(`${describe(list)}를 복사했습니다. 붙여넣을 마디를 선택하고 Ctrl+V`);
+  }
+
+  /** 선택한 첫 마디(없으면 커서가 있는 마디)부터 덮어쓴다 */
+  function pasteClip() {
+    let clip = clipboard;
+    try { clip = JSON.parse(localStorage.getItem(CLIP)) || clip; } catch (e) { /* 메모리에 있는 것을 쓴다 */ }
+    if (!clip) { toast('복사한 마디가 없습니다.'); return; }
+    const at = state.picked.size ? pickedList()[0] : state.cursor.mi;
+    const list = clip.measures.map((_, i) => at + i);
+    change(() => {
+      try {
+        state.score = M.pasteMeasures(state.score, at, clip);
+      } catch (e) {
+        toast(e.message);
+        return false;
+      }
+      state.sel = null;
+      state.cursor = { mi: at, staff: state.cursor.staff, i: 0 };
+      state.picked = new Set(list);
+      toast(`${describe(list)}에 붙여넣었습니다. (되돌리기: Ctrl+Z)`);
+    });
+  }
+
   // ───── 조옮김 (선택한 마디, 없으면 전체) ─────
   function syncTranspose() {
     const list = state.picked.size ? pickedList() : allMeasures();
@@ -1067,6 +1101,8 @@
   $('#transpose-reset').addEventListener('click', () => transpose((mi) => -state.score.measures[mi].shift));
   $('#clear-picked').addEventListener('click', clearPicked);
   $('#play-range').addEventListener('click', playRange);
+  $('#copy-measures').addEventListener('click', copyPicked);
+  $('#paste-measures').addEventListener('click', pasteClip);
   $('#chord-pop').addEventListener('submit', (e) => { e.preventDefault(); setChord($('#chord-input').value); });
   $('#chord-delete').addEventListener('click', () => setChord(''));
   $('#chord-pop').addEventListener('keydown', (e) => {
@@ -1128,6 +1164,9 @@
     if (e.ctrlKey || e.metaKey) {
       if (letter === 'z') { e.preventDefault(); e.shiftKey ? history(state.redo, state.undo) : history(state.undo, state.redo); }
       else if (letter === 'y') { e.preventDefault(); history(state.redo, state.undo); }
+      // 화면의 글자를 끌어서 선택한 경우에는 브라우저의 복사를 그대로 둔다
+      else if (letter === 'c' && !String(window.getSelection())) { e.preventDefault(); copyPicked(); }
+      else if (letter === 'v') { e.preventDefault(); pasteClip(); }
       return;
     }
     if (e.altKey) return;

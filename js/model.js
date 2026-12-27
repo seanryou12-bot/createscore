@@ -353,6 +353,58 @@
     return plan;
   }
 
+  // ───── 마디 복사 / 붙여넣기 ─────
+  /** list의 마디들을 복사한다. 앞에서 이어받던 코드·임시표는 함께 적어서 똑같이 들리게 한다 */
+  function copyMeasures(score, list) {
+    const sorted = [...list].sort((a, b) => a - b);
+    const segments = chordSegments(score);
+    const pitches = resolvePitches(score);
+    const measures = sorted.map((mi) => {
+      const out = JSON.parse(JSON.stringify(score.measures[mi]));
+      out.key = keyOf(score, mi);
+      if (sorted.includes(mi - 1)) return out;
+      const first = segments[mi][0];
+      if (first && first.k === -1) out.chords.unshift({ t: 0, name: first.name });
+      for (const staff of STAFFS) {
+        const ev = score.measures[mi][staff][0];
+        pitches.get(ev)?.forEach((note, k) => { if (note.tiedFrom) out[staff][0].pitches[k].acc = note.alter; });
+      }
+      return out;
+    });
+    // 복사한 범위 밖으로 나가는 붙임줄은 끊는다
+    for (const staff of STAFFS) {
+      const tail = measures.at(-1)[staff].at(-1);
+      if (tail) tail.tie = false;
+    }
+    return { timeSig: score.timeSig, measures };
+  }
+
+  /**
+   * at번째 마디부터 clip의 마디들로 덮어쓴 새 악보를 돌려준다. 모자란 마디는 새로 만든다.
+   * 박자가 맞지 않으면 예외를 던진다.
+   */
+  function pasteMeasures(score, at, clip) {
+    const cap = capacity(score.timeSig);
+    const tooLong = (m) => STAFFS.some((s) => usedTicks(m[s]) > cap) || m.chords.some((x) => x.t >= cap);
+    if (clip.measures.some(tooLong)) throw new Error(`복사한 마디(${clip.timeSig})가 ${score.timeSig} 박자에 들어가지 않습니다.`);
+
+    const out = JSON.parse(JSON.stringify(score));
+    const pasted = sanitize({ timeSig: score.timeSig, measures: clip.measures }).measures;
+    pasted.forEach((measure, i) => {
+      if (measure.key === out.key) measure.key = null;
+      while (out.measures.length < at + i) out.measures.push(emptyMeasure(out.measures.at(-1)));
+      out.measures[at + i] = measure;
+    });
+
+    // 뒤 마디가 이어받던 코드는 바뀌지 않게 적어 둔다
+    const next = at + pasted.length;
+    const before = chordSegments(score)[next]?.[0];
+    if (before && before.k === -1 && chordSegments(out)[next][0].name !== before.name) {
+      out.measures[next].chords.unshift({ t: 0, name: before.name });
+    }
+    return out;
+  }
+
   /** 저장 파일을 검사해서 안전한 악보 객체로 만든다. 형식이 틀리면 예외. */
   function sanitize(data) {
     if (!data || !Array.isArray(data.measures)) throw new Error('악보 파일 형식이 아닙니다.');
@@ -406,7 +458,7 @@
   const api = {
     DUR_TICKS, STAFFS, STEPS, KEYS, TIME_SIGS, DYNAMICS, ARTS, RANGE,
     eventTicks, usedTicks, capacity, emptyMeasure, newScore, keyAlter,
-    keyOf, transposeKey, transpose, buildSelection, resolvePitches, midiOf, parseChord, chordSegments, buildPlayback, sanitize,
+    keyOf, transposeKey, transpose, buildSelection, copyMeasures, pasteMeasures, resolvePitches, midiOf, parseChord, chordSegments, buildPlayback, sanitize,
   };
   if (typeof module !== 'undefined') module.exports = api;
   else root.Model = api;
